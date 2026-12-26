@@ -1,0 +1,2196 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Upload, X } from 'lucide-react';
+import { ShowroomScene } from './scene/ShowroomScene';
+import { ShowroomHUD } from './components/ShowroomHUD';
+import { StudioDrawer } from './components/StudioDrawer';
+import {
+  TeamManagerModal,
+  TeamModalViewMode,
+} from './components/TeamManagerModal';
+import { F1EngineAudio } from './audio/engineAudio';
+import {
+  cloneDefaultTeams,
+  DEFAULT_TEAMS,
+  MAX_TEAMS,
+  TeamConfig,
+  wrapTeamIndex,
+} from './data/teams';
+import { cloneDefaultLiveriesByTeam } from './data/liveryRegistry';
+import {
+  buildDefaultActiveSelections,
+  loadGarageFromIndexedDB,
+  persistGarageToIndexedDB,
+  resetGarageInIndexedDB,
+} from './data/garageDb';
+import {
+  CircuitGeometryData,
+  TRACK_CIRCUITS,
+  findClosestTrackSample,
+  TRACK_HALF_WIDTH,
+  TRACK_WALL_LIMIT,
+} from './track/circuitData';
+import {
+  computeRaceStandings,
+  createRandomizedRaceGrid,
+  stepAiCarsAndCollisions,
+} from './track/raceEngine';
+import {
+  AiCarState,
+  AppMode,
+  CameraPresetId,
+  CollisionSparkBurst,
+  LaunchChallengeState,
+  LiveryItem,
+  PaintFinish,
+  RaceLapTarget,
+  TeamLiveryState,
+  TelemetryState,
+  TireCompound,
+  TrackCameraMode,
+  TrackCarPose,
+  TrackGearMode,
+  TrackId,
+  TrackRunHudState,
+  TrackSessionMode,
+} from './types';
+
+const GEAR_THRESHOLDS = [0, 82, 128, 170, 210, 248, 282, 312, 340];
+
+function computeGearAndRpm(speed: number, isRacing: boolean): {
+  gear: number;
+  rpm: number;
+} {
+  if (speed < 1.5 && !isRacing) {
+    return { gear: 0, rpm: 4200 };
+  }
+  let gear = 1;
+  for (let g = 1; g <= 8; g++) {
+    if (speed <= GEAR_THRESHOLDS[g]) {
+      gear = g;
+      break;
+    }
+    gear = 8;
+  }
+  const low = GEAR_THRESHOLDS[gear - 1];
+  const high = GEAR_THRESHOLDS[gear];
+  const ratio = Math.min(1, Math.max(0, (speed - low) / Math.max(1, high - low)));
+  const baseRpm = gear === 1 ? 6500 : 10400;
+  const rpm = baseRpm + ratio * (14850 - baseRpm);
+  return { gear, rpm };
+}
+
+/**
+ * Downscale uploaded livery to at most 1024x1024 dataURL so it stays crisp,
+ * Safari VRAM friendly, and compact for permanent IndexedDB persistence.
+ */
+function fileToOptimizedDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image'));
+      img.onload = () => {
+        const maxDim = 1024;
+        const scale = Math.min(
+          1,
+          maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1)
+        );
+        const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export function App() {
+  // Dual-mode state: 'carousel' (Dynamic infinite Coverflow) vs 'detail' (Single-car studio)
+  const [mode, setMode] = useState<AppMode>('carousel');
+  // Unbounded virtual index wrapping smoothly across teams.length
+  const [virtualIndex, setVirtualIndex] = useState<number>(0);
+
+  // Dynamic F1 Teams (up to MAX_TEAMS = 20), per-team Livery Library, and Active Selection (persisted in IndexedDB)
+  const [teams, setTeams] = useState<TeamConfig[]>(() => cloneDefaultTeams());
+  const [liveriesByTeam, setLiveriesByTeam] = useState<
+    Record<string, LiveryItem[]>
+  >(() => cloneDefaultLiveriesByTeam());
+  const [teamLiveries, setTeamLiveries] = useState<
+    Record<string, TeamLiveryState>
+  >(() =>
+    buildDefaultActiveSelections(
+      cloneDefaultTeams(),
+      cloneDefaultLiveriesByTeam()
+    )
+  );
+  const [teamManagerOpen, setTeamManagerOpen] = useState<boolean>(false);
+  const [teamModalViewMode, setTeamModalViewMode] =
+    useState<TeamModalViewMode>('all');
+  const teamManagerOpenRef = useRef<boolean>(false);
+  teamManagerOpenRef.current = teamManagerOpen;
+  const [overLimitDetected, setOverLimitDetected] = useState<boolean>(false);
+  const [overLimitToastDismissed, setOverLimitToastDismissed] =
+    useState<boolean>(false);
+  const idbHydratedRef = useRef<boolean>(false);
+
+  const teamsRef = useRef(teams);
+  teamsRef.current = teams;
+  const liveriesByTeamRef = useRef(liveriesByTeam);
+  liveriesByTeamRef.current = liveriesByTeam;
+  const teamLiveriesRef = useRef(teamLiveries);
+  teamLiveriesRef.current = teamLiveries;
+
+  // Hydrate full garage (teams, drivers, logos, liveries, selections) from IndexedDB on startup
+  useEffect(() => {
+    let cancelled = false;
+    void loadGarageFromIndexedDB().then((snap) => {
+      if (cancelled) return;
+      setTeams(snap.teams);
+      setLiveriesByTeam(snap.liveriesByTeam);
+      setTeamLiveries(snap.activeSelections);
+      setOverLimitDetected(snap.overLimitDetected);
+      idbHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-persist any team, driver, logo, or livery changes to IndexedDB
+  useEffect(() => {
+    if (!idbHydratedRef.current) return;
+    void persistGarageToIndexedDB({ teams });
+  }, [teams]);
+
+  useEffect(() => {
+    if (!idbHydratedRef.current) return;
+    void persistGarageToIndexedDB({ liveriesByTeam });
+  }, [liveriesByTeam]);
+
+  useEffect(() => {
+    if (!idbHydratedRef.current) return;
+    void persistGarageToIndexedDB({ activeSelections: teamLiveries });
+  }, [teamLiveries]);
+
+  const [activePreset, setActivePreset] = useState<CameraPresetId>('showroom');
+  const [presetTrigger, setPresetTrigger] = useState<number>(0);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [showDriver, setShowDriver] = useState<boolean>(false);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+
+  // TRACK LAB states
+  const [tireCompound, setTireCompound] = useState<TireCompound>('soft');
+  const [steerAngleDeg, setSteerAngleDeg] = useState<number>(0);
+  const [windTunnelEnabled, setWindTunnelEnabled] = useState<boolean>(false);
+  const [photoMode, setPhotoMode] = useState<boolean>(false);
+  const [launchState, setLaunchState] = useState<LaunchChallengeState>({
+    phase: 'idle',
+    litCount: 0,
+    reactionMs: null,
+    zeroTo200Ms: null,
+  });
+
+  // TRACK RUN (F1 Circuit Test Drive & 12-Car Grand Prix Race Mode) state & high-frequency refs
+  const [trackRunActive, setTrackRunActive] = useState<boolean>(false);
+  const [trackId, setTrackId] = useState<TrackId>('practice1');
+  const [trackSessionMode, setTrackSessionMode] = useState<TrackSessionMode>('practice');
+  const [raceTotalLaps, setRaceTotalLaps] = useState<RaceLapTarget>(3);
+  const [aiCars, setAiCars] = useState<AiCarState[]>([]);
+  const [trackCamMode, setTrackCamMode] = useState<TrackCameraMode>('chase');
+  const [trackStartLightsLit, setTrackStartLightsLit] = useState<number>(0);
+  const [trackRunHud, setTrackRunHud] = useState<TrackRunHudState>({
+    active: false,
+    trackId: 'practice1',
+    sessionMode: 'practice',
+    raceTotalLaps: 3,
+    camMode: 'chase',
+    gearMode: 'D',
+    startPhase: 'countdown',
+    startLightsLit: 0,
+    reactionMs: null,
+    isOffTrack: false,
+    inSlipstream: false,
+    lapCount: 1,
+    currentLapMs: 0,
+    bestLapMs: null,
+    carX: 0,
+    carZ: 0,
+    carHeading: 0,
+    playerGridSlot: 0,
+    standings: [],
+    raceFinished: false,
+    raceFinishPosition: null,
+    raceTotalTimeMs: null,
+  });
+
+  const trackRunActiveRef = useRef<boolean>(false);
+  const trackIdRef = useRef<TrackId>('practice1');
+  const trackSessionModeRef = useRef<TrackSessionMode>('practice');
+  const raceTotalLapsRef = useRef<RaceLapTarget>(3);
+  const aiCarsRef = useRef<AiCarState[]>([]);
+  // Always holds the active circuit's CatmullRomCurve3, centerline samples, and startSample
+  const trackDataRef = useRef<CircuitGeometryData>(TRACK_CIRCUITS['practice1']);
+  const bestLapsByTrackRef = useRef<Record<TrackId, number | null>>({
+    practice1: null,
+    shanghai: null,
+  });
+  const trackCamModeRef = useRef<TrackCameraMode>('chase');
+
+  useEffect(() => {
+    trackIdRef.current = trackId;
+    trackDataRef.current = TRACK_CIRCUITS[trackId];
+  }, [trackId]);
+  const trackStartTimersRef = useRef<number[]>([]);
+  const collisionSparksRef = useRef<CollisionSparkBurst[]>([]);
+  const lastCollisionFeedbackTimeRef = useRef(0);
+  const lastSparkEmitTimeRef = useRef(0);
+  const trackPoseRef = useRef<TrackCarPose>({
+    x: 0,
+    z: 0,
+    heading: 0,
+    bodyRoll: 0,
+    steerAngleDeg: 0,
+    wallRubFlash: 0,
+    impactShake: 0,
+  });
+  const trackKeysRef = useRef({ left: false, right: false, brake: false });
+  const trackSimRef = useRef({
+    sampleIdx: 0,
+    steerInput: 0,
+    gearMode: 'D' as TrackGearMode,
+    moveDir: 1 as 1 | -1,
+    startPhase: 'countdown' as 'countdown' | 'go' | 'jump_start',
+    startLightsLit: 0,
+    lightsOutFired: false,
+    lightsOutTime: 0,
+    reactionMs: null as number | null,
+    isOffTrack: false,
+    inSlipstream: false,
+    playerGridSlot: 0,
+    crossedInitialStart: true,
+    passedMidLap: false,
+    totalProgress: 0,
+    lapCount: 1,
+    lapStartTime: 0,
+    lapRunning: false,
+    bestLapMs: null as number | null,
+    currentLapMs: 0,
+    raceFinished: false,
+    raceFinishPosition: null as number | null,
+    raceTotalTimeMs: null as number | null,
+  });
+
+  const clearTrackStartTimers = useCallback(() => {
+    for (const id of trackStartTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    trackStartTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => clearTrackStartTimers(), [clearTrackStartTimers]);
+
+  const captureCanvasRef = useRef<(() => string | null) | null>(null);
+  const launchPhaseRef = useRef<LaunchChallengeState['phase']>('idle');
+  const launchTimersRef = useRef<number[]>([]);
+  const lightsOutTimeRef = useRef<number>(0);
+  const launchStartTimeRef = useRef<number>(0);
+  const autoSprintActiveRef = useRef<boolean>(false);
+  const zeroTo200RecordedRef = useRef<boolean>(false);
+
+  const clearLaunchTimers = useCallback(() => {
+    for (const id of launchTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    launchTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => clearLaunchTimers(), [clearLaunchTimers]);
+
+  const activeTeamIdx = wrapTeamIndex(virtualIndex, teams.length);
+  const rawActiveTeam = teams[activeTeamIdx] ?? teams[0];
+  const activeTeam: TeamConfig = { ...rawActiveTeam, index: activeTeamIdx };
+  const activeTeamRef = useRef(activeTeam);
+  activeTeamRef.current = activeTeam;
+  const activeLivery = teamLiveries[activeTeam.id] ?? {
+    liveryId: null,
+    url: null,
+    name: '素车白底（空白基础贴图）',
+    finish: 'gloss',
+    driverId: null,
+  };
+  const activeTeamLiveryList: LiveryItem[] =
+    liveriesByTeam[activeTeam.id] ?? [];
+
+  // Real-time mutable telemetry ref (read at 60fps by Three.js without React re-renders)
+  const telemetryRef = useRef<TelemetryState>({
+    speed: 0,
+    gear: 0,
+    rpm: 4200,
+    throttle: 0,
+    drsOpen: 0,
+    drsAvailable: false,
+    drsEnabled: false,
+    isRacing: false,
+    isReversing: false,
+    brakingHeat: 0,
+    backfireFlash: 0,
+    isLaunchStaging: false,
+  });
+  const drsEnabledRef = useRef<boolean>(false);
+  const drsStudioAutoSuppressedRef = useRef<boolean>(false);
+
+  const [hudTelemetry, setHudTelemetry] = useState<TelemetryState>({
+    ...telemetryRef.current,
+  });
+
+  const isHoldingRef = useRef<boolean>(false);
+  const audioRef = useRef<F1EngineAudio | null>(null);
+
+  // Carousel swipe/drag tracking refs
+  const pointerDownRef = useRef<{ x: number; active: boolean }>({ x: 0, active: false });
+  const wasDraggingRef = useRef<boolean>(false);
+  const wheelCooldownRef = useRef<number>(0);
+
+  useEffect(() => {
+    const audio = new F1EngineAudio();
+    audioRef.current = audio;
+    return () => {
+      audio.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    audioRef.current?.setMuted(isMuted);
+  }, [isMuted]);
+
+  const handleStartLaunchChallenge = useCallback(() => {
+    clearLaunchTimers();
+    autoSprintActiveRef.current = false;
+    zeroTo200RecordedRef.current = false;
+    isHoldingRef.current = false;
+    drsStudioAutoSuppressedRef.current = false;
+    telemetryRef.current.speed = 0;
+    telemetryRef.current.drsOpen = 0;
+    telemetryRef.current.isRacing = false;
+    telemetryRef.current.isLaunchStaging = false;
+    launchPhaseRef.current = 'ready';
+    // Automatically glide into first-person F1 cockpit view for authentic grid launch immersion
+    setActivePreset('cockpit');
+    setPresetTrigger((n) => n + 1);
+    setLaunchState({
+      phase: 'ready',
+      litCount: 0,
+      reactionMs: null,
+      zeroTo200Ms: null,
+    });
+  }, [clearLaunchTimers]);
+
+  const handleExitLaunchChallenge = useCallback(() => {
+    clearLaunchTimers();
+    autoSprintActiveRef.current = false;
+    isHoldingRef.current = false;
+    telemetryRef.current.isLaunchStaging = false;
+    telemetryRef.current.isRacing = false;
+    launchPhaseRef.current = 'idle';
+    setLaunchState({
+      phase: 'idle',
+      litCount: 0,
+      reactionMs: null,
+      zeroTo200Ms: null,
+    });
+  }, [clearLaunchTimers]);
+
+  const handleRaceStart = useCallback(() => {
+    if (mode !== 'detail') return;
+    audioRef.current?.unlock();
+
+    // If inside Lights Out Challenge -> holding Space/button stages the clutch & starts 5-red-light sequence
+    if (launchPhaseRef.current === 'ready') {
+      clearLaunchTimers();
+      telemetryRef.current.speed = 0;
+      telemetryRef.current.isLaunchStaging = true;
+      telemetryRef.current.isRacing = false;
+      launchPhaseRef.current = 'counting';
+      setLaunchState({
+        phase: 'counting',
+        litCount: 1,
+        reactionMs: null,
+        zeroTo200Ms: null,
+      });
+
+      // Light up pods 2..5 every 820ms, then random FIA Lights Out delay (450..1550ms)
+      for (let light = 2; light <= 5; light++) {
+        const id = window.setTimeout(() => {
+          if (launchPhaseRef.current !== 'counting') return;
+          setLaunchState((prev) => ({ ...prev, litCount: light }));
+        }, (light - 1) * 820);
+        launchTimersRef.current.push(id);
+      }
+      const randomDelay = 4 * 820 + 450 + Math.random() * 1100;
+      const goId = window.setTimeout(() => {
+        if (launchPhaseRef.current !== 'counting') return;
+        lightsOutTimeRef.current = performance.now();
+        launchPhaseRef.current = 'go';
+        setLaunchState((prev) => ({ ...prev, phase: 'go', litCount: 0 }));
+      }, randomDelay);
+      launchTimersRef.current.push(goId);
+      return;
+    }
+
+    if (
+      launchPhaseRef.current === 'counting' ||
+      launchPhaseRef.current === 'go'
+    ) {
+      return;
+    }
+
+    isHoldingRef.current = true;
+    telemetryRef.current.isRacing = true;
+  }, [mode, clearLaunchTimers]);
+
+  const handleRaceEnd = useCallback(() => {
+    // Lights Out Challenge release handling
+    if (launchPhaseRef.current === 'counting') {
+      // Released BEFORE Lights Out -> JUMP START!
+      clearLaunchTimers();
+      telemetryRef.current.isLaunchStaging = false;
+      telemetryRef.current.isRacing = false;
+      launchPhaseRef.current = 'jump_start';
+      setLaunchState((prev) => ({ ...prev, phase: 'jump_start' }));
+      return;
+    }
+
+    if (launchPhaseRef.current === 'go') {
+      // Released AFTER Lights Out -> Record Reaction Time & Launch 0-200 km/h sprint!
+      const now = performance.now();
+      const reactionMs = Math.max(1, Math.round(now - lightsOutTimeRef.current));
+      launchStartTimeRef.current = now;
+      zeroTo200RecordedRef.current = false;
+      autoSprintActiveRef.current = true;
+      telemetryRef.current.isLaunchStaging = false;
+      telemetryRef.current.isRacing = true;
+      launchPhaseRef.current = 'finished';
+      setLaunchState({
+        phase: 'finished',
+        litCount: 0,
+        reactionMs,
+        zeroTo200Ms: null,
+      });
+
+      // Automatically lift off after 3.8s sprint so user can admire result & brake glow
+      const stopId = window.setTimeout(() => {
+        autoSprintActiveRef.current = false;
+        telemetryRef.current.isRacing = false;
+      }, 3800);
+      launchTimersRef.current.push(stopId);
+      return;
+    }
+
+    isHoldingRef.current = false;
+    telemetryRef.current.isRacing = false;
+  }, [clearLaunchTimers]);
+
+  // Export HD PNG Poster compositing team backdrop + giant typography + WebGL 3D scene
+  const handleExportPoster = useCallback(() => {
+    const webglDataUrl = captureCanvasRef.current?.();
+    if (!webglDataUrl) return;
+
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || 1920;
+      const h = img.naturalHeight || 1080;
+      const out = document.createElement('canvas');
+      out.width = w;
+      out.height = h;
+      const ctx = out.getContext('2d');
+      if (!ctx) return;
+
+      // 1. Studio radial gradient backdrop matching active team
+      const grad = ctx.createRadialGradient(
+        w * 0.5,
+        h * 0.34,
+        w * 0.04,
+        w * 0.5,
+        h * 0.45,
+        Math.max(w, h) * 0.72
+      );
+      grad.addColorStop(0, activeTeam.bgTop);
+      grad.addColorStop(0.76, activeTeam.bgBottom);
+      grad.addColorStop(1, '#010203');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      // 2. Giant centered backdrop team typography (vertical center at ~23% height, cleanly above car)
+      ctx.save();
+      const fontSize = Math.round(
+        activeTeam.backdropText.length > 9 ? w * 0.095 : w * 0.13
+      );
+      ctx.font = `900 ${fontSize}px "Orbitron", "Arial Black", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const centerY = h * 0.23;
+      const textGrad = ctx.createLinearGradient(
+        0,
+        centerY - fontSize * 0.5,
+        0,
+        centerY + fontSize * 0.5
+      );
+      textGrad.addColorStop(0, `${activeTeam.accentHex}55`);
+      textGrad.addColorStop(0.5, 'rgba(255,255,255,0.18)');
+      textGrad.addColorStop(1, 'rgba(255,255,255,0.02)');
+      ctx.fillStyle = textGrad;
+      ctx.fillText(activeTeam.backdropText, w * 0.5, centerY);
+      ctx.restore();
+
+      // 3. Draw live 3D WebGL frame on top
+      ctx.drawImage(img, 0, 0, w, h);
+
+      // 4. Subtle bottom-right studio badge
+      ctx.save();
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.font = `700 ${Math.max(14, Math.round(w * 0.012))}px "Orbitron", sans-serif`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`MONOPOSTO 26 · ${activeTeam.name.toUpperCase()}`, w - 32, h - 24);
+      ctx.restore();
+
+      const link = document.createElement('a');
+      link.download = `monoposto26-${activeTeam.id}-poster.png`;
+      link.href = out.toDataURL('image/png');
+      link.click();
+    };
+    img.src = webglDataUrl;
+  }, [activeTeam]);
+
+  const handleStepTeam = useCallback((delta: number) => {
+    setVirtualIndex((prev) => prev + delta);
+  }, []);
+
+  // Jump along shortest circular path in dynamic infinite N-team loop
+  const handleJumpToTeam = useCallback((targetTeamIndex: number) => {
+    setVirtualIndex((prev) => {
+      const n = Math.max(1, teamsRef.current.length);
+      const current = wrapTeamIndex(prev, n);
+      let diff = targetTeamIndex - current;
+      if (diff > n / 2) diff -= n;
+      if (diff < -n / 2) diff += n;
+      return prev + diff;
+    });
+  }, []);
+
+  const handleJumpToTeamId = useCallback(
+    (teamId: string) => {
+      const idx = teamsRef.current.findIndex((t) => t.id === teamId);
+      if (idx >= 0) {
+        handleJumpToTeam(idx);
+      }
+    },
+    [handleJumpToTeam]
+  );
+
+  // ==================== TEAM MANAGER CRUD (INDEXEDDB PERSISTED, MAX_TEAMS = 20) ====================
+  const handleAddTeam = useCallback(
+    (newTeam: TeamConfig) => {
+      if (teamsRef.current.length >= MAX_TEAMS) return;
+      const nextLen = teamsRef.current.length + 1;
+      const indexedTeam: TeamConfig = {
+        ...newTeam,
+        index: nextLen - 1,
+      };
+      setTeams((prev) => {
+        if (prev.length >= MAX_TEAMS) return prev;
+        return [...prev, { ...indexedTeam, index: prev.length }];
+      });
+      setLiveriesByTeam((prev) => ({
+        ...prev,
+        [indexedTeam.id]: prev[indexedTeam.id] ?? [],
+      }));
+      setTeamLiveries((prev) => ({
+        ...prev,
+        [indexedTeam.id]: {
+          liveryId: null,
+          url: null,
+          name: '素车白底（空白基础贴图）',
+          finish: 'gloss',
+          driverId: null,
+        },
+      }));
+      setVirtualIndex(nextLen - 1);
+    },
+    []
+  );
+
+  const handleUpdateTeam = useCallback((updatedTeam: TeamConfig) => {
+    const validDriverIds = new Set(updatedTeam.drivers.map((d) => d.id));
+
+    setTeams((prev) =>
+      prev.map((t, idx) =>
+        t.id === updatedTeam.id ? { ...updatedTeam, index: idx } : { ...t, index: idx }
+      )
+    );
+
+    // Unbind any livery whose driver seat was deleted from this team
+    setLiveriesByTeam((prev) => {
+      const list = prev[updatedTeam.id];
+      if (!list) return prev;
+      const changed = list.some(
+        (item) => item.driverId !== null && !validDriverIds.has(item.driverId)
+      );
+      if (!changed) return prev;
+      return {
+        ...prev,
+        [updatedTeam.id]: list.map((item) =>
+          item.driverId && !validDriverIds.has(item.driverId)
+            ? { ...item, driverId: null }
+            : item
+        ),
+      };
+    });
+
+    setTeamLiveries((prev) => {
+      const cur = prev[updatedTeam.id];
+      if (!cur || !cur.driverId || validDriverIds.has(cur.driverId)) return prev;
+      return {
+        ...prev,
+        [updatedTeam.id]: { ...cur, driverId: null },
+      };
+    });
+  }, []);
+
+  const handleDeleteTeam = useCallback((teamId: string) => {
+    if (teamsRef.current.length <= 1) return;
+    const prevList = teamsRef.current;
+    const deletedIdx = prevList.findIndex((t) => t.id === teamId);
+    if (deletedIdx < 0) return;
+
+    const remaining = prevList
+      .filter((t) => t.id !== teamId)
+      .map((t, idx) => ({ ...t, index: idx }));
+
+    setTeams(remaining);
+    setOverLimitDetected(remaining.length > MAX_TEAMS);
+    setLiveriesByTeam((prev) => {
+      const next = { ...prev };
+      delete next[teamId];
+      return next;
+    });
+    setTeamLiveries((prev) => {
+      const next = { ...prev };
+      delete next[teamId];
+      return next;
+    });
+    setVirtualIndex((prev) => {
+      const currWrapped = wrapTeamIndex(prev, prevList.length);
+      return Math.min(currWrapped, remaining.length - 1);
+    });
+  }, []);
+
+  // Non-destructive sync: updates built-in teams' driver lineups to latest DEFAULT_TEAMS
+  // while 100% preserving all custom uploaded liveries, logos, theme colors, and user-created teams!
+  const handleSyncDefaultDrivers = useCallback(() => {
+    const defaultDriverMap = new Map(
+      DEFAULT_TEAMS.map((t) => [t.id, t.drivers.map((d) => ({ ...d }))])
+    );
+
+    setTeams((prev) =>
+      prev.map((t, idx) => {
+        const latestDrivers = defaultDriverMap.get(t.id);
+        if (!latestDrivers) return { ...t, index: idx };
+        return {
+          ...t,
+          index: idx,
+          drivers: latestDrivers,
+        };
+      })
+    );
+
+    // Cleanly unbind any livery whose previous driverId is no longer in the refreshed lineup
+    setLiveriesByTeam((prev) => {
+      const next = { ...prev };
+      for (const [teamId, latestDrivers] of defaultDriverMap.entries()) {
+        const list = next[teamId];
+        if (!list) continue;
+        const validIds = new Set(latestDrivers.map((d) => d.id));
+        next[teamId] = list.map((item) =>
+          item.driverId && !validIds.has(item.driverId)
+            ? { ...item, driverId: null }
+            : item
+        );
+      }
+      return next;
+    });
+
+    setTeamLiveries((prev) => {
+      const next = { ...prev };
+      for (const [teamId, latestDrivers] of defaultDriverMap.entries()) {
+        const cur = next[teamId];
+        if (!cur || !cur.driverId) continue;
+        const validIds = new Set(latestDrivers.map((d) => d.id));
+        if (!validIds.has(cur.driverId)) {
+          next[teamId] = { ...cur, driverId: null };
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResetDefaultGarage = useCallback(async () => {
+    const snap = await resetGarageInIndexedDB();
+    setTeams(snap.teams);
+    setLiveriesByTeam(snap.liveriesByTeam);
+    setTeamLiveries(snap.activeSelections);
+    setOverLimitDetected(false);
+    setVirtualIndex(0);
+  }, []);
+
+  const handleEnterDetail = useCallback(() => {
+    setMode('detail');
+    setActivePreset('showroom');
+    setPresetTrigger((n) => n + 1);
+  }, []);
+
+  const beginTrackStartSequence = useCallback(
+    (
+      targetTrackId: TrackId,
+      targetSessionMode: TrackSessionMode = trackSessionModeRef.current,
+      targetLaps: RaceLapTarget = raceTotalLapsRef.current
+    ) => {
+      clearTrackStartTimers();
+      isHoldingRef.current = false;
+      trackKeysRef.current = { left: false, right: false, brake: false };
+      const circuit = TRACK_CIRCUITS[targetTrackId];
+      const n = circuit.samples.length;
+      trackIdRef.current = targetTrackId;
+      trackDataRef.current = circuit;
+      trackSessionModeRef.current = targetSessionMode;
+      raceTotalLapsRef.current = targetLaps;
+      const savedBest = bestLapsByTrackRef.current[targetTrackId];
+
+      let startX = circuit.startSample.x;
+      let startZ = circuit.startSample.z;
+      let startHeading = circuit.startSample.heading;
+      let startSampleIdx = 0;
+      let playerGridSlot = 0;
+      let crossedInitialStart = true;
+      let initialProgress = 0;
+      let spawnedAi: AiCarState[] = [];
+
+      if (targetSessionMode === 'race') {
+        const grid = createRandomizedRaceGrid(
+          circuit,
+          activeTeamRef.current.id,
+          teamsRef.current,
+          teamLiveriesRef.current,
+          liveriesByTeamRef.current
+        );
+        playerGridSlot = grid.playerGridSlot;
+        startX = grid.playerStartPose.x;
+        startZ = grid.playerStartPose.z;
+        startHeading = grid.playerStartPose.heading;
+        startSampleIdx = grid.playerStartPose.sampleIdx;
+        crossedInitialStart = startSampleIdx < n * 0.5;
+        initialProgress =
+          startSampleIdx > n * 0.5 ? (startSampleIdx - n) / n : startSampleIdx / n;
+        spawnedAi = grid.aiCars;
+      }
+
+      aiCarsRef.current = spawnedAi;
+      setAiCars(spawnedAi);
+
+      trackPoseRef.current = {
+        x: startX,
+        z: startZ,
+        heading: startHeading,
+        bodyRoll: 0,
+        steerAngleDeg: 0,
+        wallRubFlash: 0,
+        impactShake: 0,
+      };
+      collisionSparksRef.current = [];
+      trackSimRef.current = {
+        sampleIdx: startSampleIdx,
+        steerInput: 0,
+        gearMode: 'D',
+        moveDir: 1,
+        startPhase: 'countdown',
+        startLightsLit: 0,
+        lightsOutFired: false,
+        lightsOutTime: 0,
+        reactionMs: null,
+        isOffTrack: false,
+        inSlipstream: false,
+        playerGridSlot,
+        crossedInitialStart,
+        passedMidLap: false,
+        totalProgress: initialProgress,
+        lapCount: 1,
+        lapStartTime: 0,
+        lapRunning: false,
+        bestLapMs: savedBest,
+        currentLapMs: 0,
+        raceFinished: false,
+        raceFinishPosition: null,
+        raceTotalTimeMs: null,
+      };
+      telemetryRef.current.speed = 0;
+      telemetryRef.current.gear = 0;
+      telemetryRef.current.drsOpen = 0;
+      telemetryRef.current.drsAvailable = false;
+      telemetryRef.current.drsEnabled = false;
+      drsEnabledRef.current = false;
+      drsStudioAutoSuppressedRef.current = false;
+      telemetryRef.current.isRacing = false;
+      telemetryRef.current.isReversing = false;
+      telemetryRef.current.isLaunchStaging = false;
+      telemetryRef.current.brakingHeat = 0;
+      telemetryRef.current.backfireFlash = 0;
+
+      const initialStandings =
+        targetSessionMode === 'race'
+          ? computeRaceStandings({
+              playerTeam: activeTeamRef.current,
+              playerPose: trackPoseRef.current,
+              playerTotalProgress: initialProgress,
+              playerFinished: false,
+              playerFinishTimeMs: null,
+              aiCars: spawnedAi,
+            })
+          : [];
+
+      setTrackStartLightsLit(0);
+      setTrackRunHud({
+        active: true,
+        trackId: targetTrackId,
+        sessionMode: targetSessionMode,
+        raceTotalLaps: targetLaps,
+        camMode: trackCamModeRef.current,
+        gearMode: 'D',
+        startPhase: 'countdown',
+        startLightsLit: 0,
+        reactionMs: null,
+        isOffTrack: false,
+        inSlipstream: false,
+        lapCount: 1,
+        currentLapMs: 0,
+        bestLapMs: savedBest,
+        carX: startX,
+        carZ: startZ,
+        carHeading: startHeading,
+        playerGridSlot,
+        standings: initialStandings,
+        raceFinished: false,
+        raceFinishPosition: null,
+        raceTotalTimeMs: null,
+      });
+
+      // Illuminate 5 physical gantry red lights every 0.8s with crisp FIA beeps
+      for (let i = 1; i <= 5; i++) {
+        const id = window.setTimeout(() => {
+          if (!trackRunActiveRef.current) return;
+          if (trackSimRef.current.startPhase !== 'countdown') return;
+          trackSimRef.current.startLightsLit = i;
+          setTrackStartLightsLit(i);
+          audioRef.current?.playStartLightBeep(false);
+        }, 450 + (i - 1) * 800);
+        trackStartTimersRef.current.push(id);
+      }
+
+      // Random FIA Lights Out delay (0.5s – 1.8s) after all 5 red lights are lit
+      const lightsOutDelay = 450 + 4 * 800 + 500 + Math.random() * 1300;
+      const goId = window.setTimeout(() => {
+        if (!trackRunActiveRef.current) return;
+        const now = performance.now();
+        trackSimRef.current.startLightsLit = 0;
+        trackSimRef.current.lightsOutFired = true;
+        trackSimRef.current.lightsOutTime = now;
+        setTrackStartLightsLit(0);
+        if (trackSimRef.current.startPhase === 'countdown') {
+          trackSimRef.current.startPhase = 'go';
+          trackSimRef.current.lapRunning = true;
+          trackSimRef.current.lapStartTime = now;
+          audioRef.current?.playStartLightBeep(true);
+        }
+      }, lightsOutDelay);
+      trackStartTimersRef.current.push(goId);
+    },
+    [clearTrackStartTimers]
+  );
+
+  const handleStartTrackRun = useCallback(() => {
+    clearLaunchTimers();
+    autoSprintActiveRef.current = false;
+    launchPhaseRef.current = 'idle';
+    setLaunchState({
+      phase: 'idle',
+      litCount: 0,
+      reactionMs: null,
+      zeroTo200Ms: null,
+    });
+    setDrawerOpen(false);
+    setPhotoMode(false);
+    audioRef.current?.unlock();
+
+    trackRunActiveRef.current = true;
+    trackCamModeRef.current = 'chase';
+    setTrackCamMode('chase');
+    setTrackRunActive(true);
+    beginTrackStartSequence(
+      trackIdRef.current,
+      trackSessionModeRef.current,
+      raceTotalLapsRef.current
+    );
+  }, [clearLaunchTimers, beginTrackStartSequence]);
+
+  const handleSelectTrack = useCallback(
+    (nextTrackId: TrackId) => {
+      if (nextTrackId === trackIdRef.current && trackRunActiveRef.current) return;
+      trackIdRef.current = nextTrackId;
+      trackDataRef.current = TRACK_CIRCUITS[nextTrackId];
+      setTrackId(nextTrackId);
+      if (trackRunActiveRef.current) {
+        audioRef.current?.unlock();
+        beginTrackStartSequence(
+          nextTrackId,
+          trackSessionModeRef.current,
+          raceTotalLapsRef.current
+        );
+      }
+    },
+    [beginTrackStartSequence]
+  );
+
+  const handleSelectSessionMode = useCallback(
+    (nextMode: TrackSessionMode) => {
+      if (nextMode === trackSessionModeRef.current && trackRunActiveRef.current) return;
+      trackSessionModeRef.current = nextMode;
+      setTrackSessionMode(nextMode);
+      if (trackRunActiveRef.current) {
+        audioRef.current?.unlock();
+        beginTrackStartSequence(trackIdRef.current, nextMode, raceTotalLapsRef.current);
+      }
+    },
+    [beginTrackStartSequence]
+  );
+
+  const handleSelectRaceLaps = useCallback(
+    (nextLaps: RaceLapTarget) => {
+      if (nextLaps === raceTotalLapsRef.current && trackRunActiveRef.current) return;
+      raceTotalLapsRef.current = nextLaps;
+      setRaceTotalLaps(nextLaps);
+      if (trackRunActiveRef.current && trackSessionModeRef.current === 'race') {
+        audioRef.current?.unlock();
+        beginTrackStartSequence(trackIdRef.current, 'race', nextLaps);
+      }
+    },
+    [beginTrackStartSequence]
+  );
+
+  const handleRestartTrackRun = useCallback(() => {
+    if (!trackRunActiveRef.current) return;
+    audioRef.current?.unlock();
+    beginTrackStartSequence(
+      trackIdRef.current,
+      trackSessionModeRef.current,
+      raceTotalLapsRef.current
+    );
+  }, [beginTrackStartSequence]);
+
+  const handleExitTrackRun = useCallback(() => {
+    clearTrackStartTimers();
+    trackRunActiveRef.current = false;
+    isHoldingRef.current = false;
+    trackKeysRef.current = { left: false, right: false, brake: false };
+    telemetryRef.current.speed = 0;
+    telemetryRef.current.gear = 0;
+    telemetryRef.current.drsOpen = 0;
+    telemetryRef.current.drsAvailable = false;
+    telemetryRef.current.drsEnabled = false;
+    drsEnabledRef.current = false;
+    drsStudioAutoSuppressedRef.current = false;
+    telemetryRef.current.isRacing = false;
+    telemetryRef.current.isReversing = false;
+    telemetryRef.current.brakingHeat = 0;
+    telemetryRef.current.backfireFlash = 0;
+    trackPoseRef.current = {
+      x: 0,
+      z: 0,
+      heading: 0,
+      bodyRoll: 0,
+      steerAngleDeg: 0,
+      wallRubFlash: 0,
+      impactShake: 0,
+    };
+    collisionSparksRef.current = [];
+    setTrackStartLightsLit(0);
+    aiCarsRef.current = [];
+    setAiCars([]);
+    setTrackRunActive(false);
+    setTrackRunHud((prev) => ({ ...prev, active: false }));
+    setActivePreset('showroom');
+    setPresetTrigger((n) => n + 1);
+  }, [clearTrackStartTimers]);
+
+  const handleToggleTrackCam = useCallback(() => {
+    setTrackCamMode((prev) => {
+      const next: TrackCameraMode = prev === 'chase' ? 'tcam' : 'chase';
+      trackCamModeRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleToggleTrackGearMode = useCallback(() => {
+    if (!trackRunActiveRef.current) return;
+    const sim = trackSimRef.current;
+    const nextMode: TrackGearMode = sim.gearMode === 'D' ? 'R' : 'D';
+    sim.gearMode = nextMode;
+    if (nextMode === 'R') {
+      drsEnabledRef.current = false;
+      telemetryRef.current.drsEnabled = false;
+    }
+    if (telemetryRef.current.speed < 2) {
+      sim.moveDir = nextMode === 'R' ? -1 : 1;
+      telemetryRef.current.isReversing = nextMode === 'R';
+      telemetryRef.current.gear = nextMode === 'R' ? -1 : 0;
+    }
+    setTrackRunHud((prev) => ({ ...prev, gearMode: nextMode }));
+  }, []);
+
+  const handleToggleDrs = useCallback(() => {
+    if (mode !== 'detail') return;
+    const tel = telemetryRef.current;
+    if (tel.isLaunchStaging) return;
+
+    if (trackRunActiveRef.current) {
+      if (drsEnabledRef.current) {
+        drsEnabledRef.current = false;
+        tel.drsEnabled = false;
+        return;
+      }
+      // On track: manual DRS available >= 200 km/h in forward D gear while on-track
+      const blockedOnTrack =
+        trackSimRef.current.gearMode === 'R' ||
+        trackSimRef.current.isOffTrack ||
+        trackKeysRef.current.brake;
+      if (!blockedOnTrack && tel.speed >= 200) {
+        drsEnabledRef.current = true;
+        tel.drsEnabled = true;
+      }
+      return;
+    }
+
+    // In Single-Car Studio / TRACK LAB:
+    // - Auto-DRS opens during FULL THROTTLE >= 200 km/h (unless manually closed via D during that run)
+    // - Manual D / HUD button / TRACK LAB switch freely toggles DRS at any speed (including 0 km/h!)
+    const studioRacingHighSpeed =
+      (isHoldingRef.current || autoSprintActiveRef.current) && tel.speed >= 200;
+    const currentlyOpen =
+      drsEnabledRef.current ||
+      (studioRacingHighSpeed && !drsStudioAutoSuppressedRef.current);
+
+    if (currentlyOpen) {
+      drsEnabledRef.current = false;
+      if (studioRacingHighSpeed) {
+        drsStudioAutoSuppressedRef.current = true;
+      }
+      tel.drsEnabled = false;
+    } else {
+      drsStudioAutoSuppressedRef.current = false;
+      if (!studioRacingHighSpeed) {
+        drsEnabledRef.current = true;
+      }
+      tel.drsEnabled = true;
+    }
+  }, [mode]);
+
+  const handleBackToCarousel = useCallback(() => {
+    handleExitTrackRun();
+    handleExitLaunchChallenge();
+    handleRaceEnd();
+    setPhotoMode(false);
+    setDrawerOpen(false);
+    setMode('carousel');
+  }, [handleExitTrackRun, handleExitLaunchChallenge, handleRaceEnd]);
+
+  // Keyboard shortcuts: ← / → in carousel, Enter to enter garage, Space to race in detail, ESC to back/close
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (teamManagerOpenRef.current) return;
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT';
+      if (isInput) return;
+
+      if (e.code === 'Escape') {
+        if (trackRunActiveRef.current) {
+          handleExitTrackRun();
+        } else if (photoMode) {
+          setPhotoMode(false);
+        } else if (launchPhaseRef.current !== 'idle') {
+          handleExitLaunchChallenge();
+        } else if (drawerOpen) {
+          setDrawerOpen(false);
+        } else if (mode === 'detail') {
+          handleBackToCarousel();
+        }
+        return;
+      }
+
+      if (trackRunActiveRef.current) {
+        if (e.code === 'KeyG' && !e.repeat) {
+          e.preventDefault();
+          handleToggleTrackGearMode();
+          return;
+        }
+        if (e.code === 'KeyR' && !e.repeat) {
+          e.preventDefault();
+          handleRestartTrackRun();
+          return;
+        }
+        if (e.code === 'ArrowLeft') {
+          e.preventDefault();
+          trackKeysRef.current.left = true;
+          return;
+        }
+        if (e.code === 'ArrowRight') {
+          e.preventDefault();
+          trackKeysRef.current.right = true;
+          return;
+        }
+        if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+          e.preventDefault();
+          trackKeysRef.current.brake = true;
+          return;
+        }
+      }
+
+      if (mode === 'detail' && e.code === 'KeyD' && !e.repeat) {
+        e.preventDefault();
+        handleToggleDrs();
+        return;
+      }
+
+      if (mode === 'carousel') {
+        if (e.code === 'ArrowLeft') {
+          e.preventDefault();
+          handleStepTeam(-1);
+        } else if (e.code === 'ArrowRight') {
+          e.preventDefault();
+          handleStepTeam(1);
+        } else if (e.code === 'Enter') {
+          e.preventDefault();
+          handleEnterDetail();
+        }
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!e.repeat) {
+          handleRaceStart();
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        handleRaceEnd();
+      }
+      if (e.code === 'ArrowLeft') {
+        trackKeysRef.current.left = false;
+      }
+      if (e.code === 'ArrowRight') {
+        trackKeysRef.current.right = false;
+      }
+      if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        trackKeysRef.current.brake = false;
+      }
+    };
+    const onBlur = () => {
+      trackKeysRef.current = { left: false, right: false, brake: false };
+      handleRaceEnd();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    mode,
+    photoMode,
+    drawerOpen,
+    handleRestartTrackRun,
+    handleToggleTrackGearMode,
+    handleToggleDrs,
+    handleExitTrackRun,
+    handleExitLaunchChallenge,
+    handleStepTeam,
+    handleEnterDetail,
+    handleBackToCarousel,
+    handleRaceStart,
+    handleRaceEnd,
+  ]);
+
+  // 60fps F1 acceleration / 1-8 gearshift / DRS / brake glow / exhaust backfire physics loop
+  useEffect(() => {
+    let rafId = 0;
+    let lastTime = performance.now();
+    let uiSyncAccum = 0;
+    let prevRacing = false;
+    let prevGear = 0;
+
+    const tick = (now: number) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      const tel = telemetryRef.current;
+      const staging = tel.isLaunchStaging;
+      const racing = isHoldingRef.current || autoSprintActiveRef.current;
+      const inTrackRun = trackRunActiveRef.current;
+      const simTrack = trackSimRef.current;
+      const targetDir: 1 | -1 = inTrackRun && simTrack.gearMode === 'R' ? -1 : 1;
+
+      if (inTrackRun && simTrack.moveDir !== targetDir && tel.speed <= 0.6) {
+        simTrack.moveDir = targetDir;
+        tel.speed = 0;
+      }
+      const needsDirectionStop =
+        inTrackRun && simTrack.moveDir !== targetDir && tel.speed > 0.6;
+
+      if (staging) {
+        // Stationary clutch-staged revving on the starting grid (~11,500 RPM)
+        tel.speed = 0;
+        tel.gear = 1;
+        tel.throttle = Math.min(0.82, tel.throttle + dt * 4.5);
+        tel.rpm = 11400 + Math.sin(now * 0.06) * 320;
+        tel.drsOpen = 0;
+        tel.isRacing = false;
+        tel.isReversing = false;
+        tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 1.2);
+        tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 5.5);
+      } else if (needsDirectionStop) {
+        // Smoothly brake to a full stop before switching direction (no harsh teleport/snap)
+        tel.throttle = 0;
+        const stopDecel = 240 + tel.speed * 0.95;
+        tel.speed = Math.max(0, tel.speed - stopDecel * dt);
+        tel.brakingHeat = Math.min(0.9, tel.brakingHeat + dt * 3.0);
+        tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
+        tel.isRacing = false;
+        tel.isReversing = simTrack.moveDir === -1 && tel.speed > 0.2;
+        if (tel.speed <= 0.6) {
+          tel.speed = 0;
+          simTrack.moveDir = targetDir;
+        }
+        tel.gear = simTrack.gearMode === 'R' ? -1 : computeGearAndRpm(tel.speed, false).gear;
+        tel.rpm = 4200 + (tel.speed / 120) * 5200;
+      } else if (racing) {
+        const offTrackPenalty = inTrackRun && simTrack.isOffTrack;
+        if (inTrackRun && simTrack.gearMode === 'R') {
+          // Reverse gear (R): Spacebar accelerates backward up to 100 km/h (capped to 45 km/h if off-track)
+          const maxRevSpeed = offTrackPenalty ? 45 : 100;
+          tel.throttle = offTrackPenalty ? 0.35 : Math.min(1, tel.throttle + dt * 4.8);
+          if (tel.speed > maxRevSpeed) {
+            tel.speed = Math.max(maxRevSpeed, tel.speed - (95 + tel.speed * 0.8) * dt);
+          } else {
+            const revRatio = tel.speed / 100;
+            const revAccel = (54 * (1 - revRatio * 0.65) + 12) * tel.throttle;
+            tel.speed = Math.min(maxRevSpeed, tel.speed + revAccel * dt);
+          }
+          tel.gear = -1;
+          tel.rpm = 4800 + (tel.speed / 100) * 6800;
+          tel.isRacing = true;
+          tel.isReversing = tel.speed > 0.2;
+          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+          tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
+        } else if (offTrackPenalty) {
+          // Off-track gravel/run-off penalty (75 km/h cap):
+          // Above 75 km/h -> decays rapidly down to 75 km/h even under full throttle;
+          // Below 75 km/h (including 0 km/h standstill) -> accelerates gently up to 75 km/h to rejoin track cleanly.
+          const offTrackCap = 75;
+          tel.throttle = Math.min(0.65, tel.throttle + dt * 3.5);
+          if (tel.speed > offTrackCap) {
+            const offTrackDrag = 95 + tel.speed * 0.85;
+            tel.speed = Math.max(offTrackCap, tel.speed - offTrackDrag * dt);
+          } else {
+            const limpAccel = (32 * (1 - tel.speed / 95) + 8) * tel.throttle;
+            tel.speed = Math.min(offTrackCap, tel.speed + limpAccel * dt);
+          }
+          const { gear, rpm } = computeGearAndRpm(tel.speed, true);
+          tel.gear = gear;
+          tel.rpm = rpm;
+          tel.isRacing = true;
+          tel.isReversing = false;
+          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.6);
+          tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
+        } else {
+          tel.throttle = Math.min(1, tel.throttle + dt * 5.0);
+          const studioAutoDrs =
+            !inTrackRun && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
+          const drsActive =
+            (drsEnabledRef.current || studioAutoDrs) && tel.speed >= 200;
+          const slipstreamBonus =
+            inTrackRun && trackSessionModeRef.current === 'race' && simTrack.inSlipstream;
+          const maxSpeed = (drsActive ? 335 : 300) + (slipstreamBonus ? 8 : 0);
+
+          // Authentic F1 acceleration curve: 0-100 ~2.5s, 0-200 ~5.0s,
+          // >200 tapers gently to ~300 km/h (DRS closed) or rockets to 335 km/h (DRS open) + slipstream draft boost
+          if (!drsActive && !slipstreamBonus && tel.speed > 300) {
+            // Aero drag smoothly bleeds speed back toward 300 km/h after closing DRS
+            tel.speed = Math.max(300, tel.speed - (tel.speed - 300) * dt * 1.45 - 4 * dt);
+          } else {
+            let accel: number;
+            if (tel.speed < 100) {
+              accel = (44 - (tel.speed / 100) * 5) * tel.throttle;
+            } else if (tel.speed < 200) {
+              accel = (39 - ((tel.speed - 100) / 100) * 4.5) * tel.throttle;
+            } else if (drsActive) {
+              const highRatio = Math.min(1, (tel.speed - 200) / 135);
+              accel = (33 * Math.pow(1 - highRatio, 1.15) + 3.8) * tel.throttle;
+            } else {
+              const highRatio = Math.min(1, (tel.speed - 200) / 100);
+              accel = (17.5 * Math.pow(1 - highRatio, 1.35)) * tel.throttle;
+            }
+            if (slipstreamBonus) {
+              accel *= 1.13;
+            }
+            tel.speed = Math.min(maxSpeed, tel.speed + accel * dt);
+          }
+
+          // Record 0-200 km/h sprint time during Lights Out Launch Challenge
+          if (
+            autoSprintActiveRef.current &&
+            !zeroTo200RecordedRef.current &&
+            tel.speed >= 200
+          ) {
+            zeroTo200RecordedRef.current = true;
+            const zeroTo200Ms = Math.round(now - launchStartTimeRef.current);
+            setLaunchState((prev) => ({ ...prev, zeroTo200Ms }));
+          }
+
+          const { gear, rpm } = computeGearAndRpm(tel.speed, true);
+          tel.gear = gear;
+          const jitter = tel.speed > 328 ? Math.sin(now * 0.05) * 180 : 0;
+          tel.rpm = rpm + jitter;
+          tel.isRacing = true;
+          tel.isReversing = false;
+          // Cool brake discs while accelerating
+          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+          tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
+        }
+      } else {
+        tel.throttle = Math.max(0, tel.throttle - dt * 5.2);
+        // Realistic F1 aerodynamic drag (v^2) + engine braking coasting (~5.2s from 336 -> 0 km/h)
+        // Plus pure braking (ArrowDown / S stops cleanly at 0, never auto-reverses) and off-track gravel drag
+        const speedNorm = tel.speed / 336;
+        const heavyBrake =
+          inTrackRun && trackKeysRef.current.brake ? 230 : 0;
+        const offTrackCoastDrag =
+          inTrackRun && simTrack.isOffTrack
+            ? 85 + tel.speed * 0.6
+            : 0;
+        const decel =
+          14 + 38 * speedNorm + 115 * speedNorm * speedNorm + heavyBrake + offTrackCoastDrag;
+        tel.speed = Math.max(0, tel.speed - decel * dt);
+
+        const inReverseMode = inTrackRun && simTrack.gearMode === 'R';
+        const computed = computeGearAndRpm(tel.speed, false);
+        const gear = inReverseMode ? -1 : computed.gear;
+        const rpm = inReverseMode ? 4200 + (tel.speed / 100) * 5800 : computed.rpm;
+
+        // Trigger brief blue-purple exhaust backfire on high-speed throttle lift-off OR downshifts
+        if (
+          !inReverseMode &&
+          ((prevRacing && tel.speed > 95) ||
+            (gear > 0 && gear < prevGear && tel.speed > 55))
+        ) {
+          tel.backfireFlash = 1.0;
+        } else {
+          tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 5.8);
+        }
+
+        // Subtle orange-red brake disc thermal glow during high-speed decel or heavy braking
+        if (tel.speed > 80 || (heavyBrake > 0 && tel.speed > 25)) {
+          const targetHeat =
+            heavyBrake > 0
+              ? 1.0
+              : Math.min(0.85, (tel.speed - 70) / 240);
+          tel.brakingHeat += (targetHeat - tel.brakingHeat) * Math.min(1, dt * 4.5);
+        } else {
+          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.45);
+        }
+
+        tel.gear = gear;
+        tel.rpm = rpm;
+        tel.isRacing = false;
+        tel.isReversing = inTrackRun && simTrack.moveDir === -1 && tel.speed > 0.2;
+      }
+
+      // Unified DRS System:
+      // - In Showroom FULL THROTTLE (!inTrackRun): auto-deploys >= 200 km/h & closes on lift-off, while D / TRACK LAB still freely toggles DRS at any speed (including 0 km/h)
+      // - In Track Run / Race Mode (inTrackRun): standby >= 200 km/h; opens on D and stays open until braking, < 175 km/h, reverse, or off-track
+      if (staging) {
+        drsEnabledRef.current = false;
+        drsStudioAutoSuppressedRef.current = false;
+        tel.drsAvailable = false;
+        tel.drsEnabled = false;
+      } else if (inTrackRun) {
+        drsStudioAutoSuppressedRef.current = false;
+        const trackEligibleToOpen =
+          tel.speed >= 200 &&
+          simTrack.gearMode === 'D' &&
+          !simTrack.isOffTrack &&
+          !trackKeysRef.current.brake;
+        const trackEligibleToStayOpen =
+          tel.speed >= 175 &&
+          simTrack.gearMode === 'D' &&
+          !simTrack.isOffTrack &&
+          !trackKeysRef.current.brake;
+        if (drsEnabledRef.current && !trackEligibleToStayOpen) {
+          drsEnabledRef.current = false;
+        }
+        tel.drsAvailable = trackEligibleToOpen;
+        tel.drsEnabled = drsEnabledRef.current;
+      } else {
+        if (!racing || tel.speed < 175) {
+          drsStudioAutoSuppressedRef.current = false;
+        }
+        const studioAutoOpen =
+          racing && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
+        const studioDrsOpen = drsEnabledRef.current || studioAutoOpen;
+        tel.drsAvailable = studioDrsOpen || tel.speed >= 200;
+        tel.drsEnabled = studioDrsOpen;
+      }
+      const targetDrsFlap = tel.drsEnabled ? 1 : 0;
+      tel.drsOpen += (targetDrsFlap - tel.drsOpen) * Math.min(1, dt * 10);
+
+      // TRACK RUN 3D circuit driving physics: full grip (zero lateral slip), snappy steering,
+      // gentle Track Assist, corner-entry overspeed protection, and soft-slide invisible air walls
+      if (trackRunActiveRef.current) {
+        const keys = trackKeysRef.current;
+        const sim = trackSimRef.current;
+        const pose = trackPoseRef.current;
+        const activeCircuit = trackDataRef.current;
+        const activeTrackId = activeCircuit.id;
+        const samples = activeCircuit.samples;
+        const n = samples.length;
+
+        const targetSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
+        // Snappy steering response (eliminates understeer)
+        sim.steerInput += (targetSteer - sim.steerInput) * Math.min(1, dt * 18);
+        pose.steerAngleDeg = sim.steerInput * 25;
+
+        // Pure Pursuit lookahead point (8 samples ahead on centerline) — directional assist only, never overrides player speed
+        const targetPt = samples[(sim.sampleIdx + 8) % n];
+
+        const speedMs = tel.speed / 3.6;
+        if (speedMs > 0.25) {
+          // Player has 100% control over speed; steering rate naturally tapers at very high speed for authentic slight understeer
+          // Multiplying by sim.moveDir (+1 forward, -1 reverse) gives authentic reverse steering geometry
+          const speedRatio = Math.min(1, tel.speed / 336);
+          const turnRate =
+            (3.45 - 2.15 * Math.pow(speedRatio, 1.25)) * Math.min(1, speedMs / 4.2);
+          pose.heading += sim.steerInput * turnRate * sim.moveDir * dt;
+
+          // Subtle Pure Pursuit micro-stabilization (~25% weight, capped angle, forward only):
+          // Gently steadies slight straight-line drift when not steering, but NEVER turns corners for the player.
+          if (targetSteer === 0 && sim.moveDir === 1) {
+            const dx = targetPt.x - pose.x;
+            const dz = targetPt.z - pose.z;
+            if (dx * dx + dz * dz > 1.0) {
+              const desiredHeading = Math.atan2(dx, dz);
+              let angleDiff = desiredHeading - pose.heading;
+              while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+              while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+              const clampedDiff = Math.max(-0.28, Math.min(0.28, angleDiff));
+              pose.heading += clampedDiff * Math.min(1, dt * 0.72);
+            }
+          }
+        }
+
+        // Subtle lateral cornering body roll + light gravel vibration when off-track
+        const offTrackRumble =
+          sim.isOffTrack && tel.speed > 8
+            ? Math.sin(now * 0.055) * 0.018 * Math.min(1, tel.speed / 80)
+            : 0;
+        const targetRoll =
+          -sim.steerInput * sim.moveDir * Math.min(1, tel.speed / 240) * 0.028 + offTrackRumble;
+        pose.bodyRoll += (targetRoll - pose.bodyRoll) * Math.min(1, dt * 11);
+
+        // Zero lateral slip: velocity is 100% locked to car heading (forward or reverse)
+        pose.x += Math.sin(pose.heading) * speedMs * sim.moveDir * dt;
+        pose.z += Math.cos(pose.heading) * speedMs * sim.moveDir * dt;
+
+        // Soft-Slide Invisible Air-Wall: strictly uses local progress window around currentTrackIdx
+        const prevSampleIdx = sim.sampleIdx;
+        const closest = findClosestTrackSample(
+          samples,
+          pose.x,
+          pose.z,
+          prevSampleIdx,
+          sim.moveDir === -1
+        );
+        sim.sampleIdx = closest.index;
+
+        // Off-Track detection: strictly outside the two glowing track limit lines
+        sim.isOffTrack = Math.abs(closest.lateralOffset) > TRACK_HALF_WIDTH;
+
+        if (Math.abs(closest.lateralOffset) > TRACK_WALL_LIMIT) {
+          const wallSign = Math.sign(closest.lateralOffset);
+          const clampedLat = wallSign * (TRACK_WALL_LIMIT - 0.08);
+          pose.x = closest.sample.x + closest.sample.nx * clampedLat;
+          pose.z = closest.sample.z + closest.sample.nz * clampedLat;
+
+          // Only guide heading along track tangent if player isn't actively steering away from the wall
+          const steeringAwayFromWall = wallSign * targetSteer > 0;
+          if (!steeringAwayFromWall) {
+            let angleDiff = closest.sample.heading - pose.heading;
+            while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+            while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+            pose.heading += angleDiff * Math.min(1, dt * 10.0);
+          }
+
+          // Gentle wall-rub speed scrub + trigger subtle barrier opacity pulse
+          tel.speed = Math.max(0, tel.speed * (1 - dt * 0.65));
+          pose.wallRubFlash = 1.0;
+        } else {
+          pose.wallRubFlash = Math.max(0, pose.wallRubFlash - dt * 4.5);
+        }
+
+        // Detect Jump Start (moving off grid before 5 gantry lights go out) OR record Reaction Time after Lights Out
+        if (sim.startPhase === 'countdown' && tel.speed > 4) {
+          sim.startPhase = 'jump_start';
+          sim.lapRunning = true;
+          sim.lapStartTime = now;
+        } else if (
+          sim.startPhase === 'go' &&
+          sim.reactionMs === null &&
+          (racing || tel.speed > 2)
+        ) {
+          sim.reactionMs = Math.max(1, Math.round(now - sim.lightsOutTime));
+        }
+
+        // Start & update lap timer + continuous race progress (forward crossings only)
+        if (sim.sampleIdx > n * 0.35 && sim.sampleIdx < n * 0.72) {
+          sim.passedMidLap = true;
+        }
+        if (sim.lapRunning) {
+          if (sim.moveDir === 1 && prevSampleIdx > n * 0.82 && sim.sampleIdx < n * 0.18) {
+            if (!sim.crossedInitialStart) {
+              // First Start/Finish crossing right after launching from P1..P12 grid (still Lap 1)
+              sim.crossedInitialStart = true;
+            } else if (sim.passedMidLap) {
+              const finishedMs = now - sim.lapStartTime;
+              sim.passedMidLap = false;
+              if (finishedMs > 8000) {
+                if (sim.bestLapMs === null || finishedMs < sim.bestLapMs) {
+                  sim.bestLapMs = finishedMs;
+                  bestLapsByTrackRef.current[activeTrackId] = finishedMs;
+                }
+                if (
+                  trackSessionModeRef.current === 'race' &&
+                  !sim.raceFinished &&
+                  sim.lapCount >= raceTotalLapsRef.current
+                ) {
+                  sim.raceFinished = true;
+                  sim.raceTotalTimeMs = now - (sim.lightsOutTime || sim.lapStartTime);
+                  const finalStandings = computeRaceStandings({
+                    playerTeam: activeTeamRef.current,
+                    playerPose: pose,
+                    playerTotalProgress: sim.lapCount + sim.sampleIdx / n,
+                    playerFinished: true,
+                    playerFinishTimeMs: sim.raceTotalTimeMs,
+                    aiCars: aiCarsRef.current,
+                  });
+                  sim.raceFinishPosition =
+                    finalStandings.find((s) => s.isPlayer)?.position ?? 1;
+                } else {
+                  sim.lapCount += 1;
+                }
+                sim.lapStartTime = now;
+              }
+            }
+          }
+          sim.currentLapMs = now - sim.lapStartTime;
+        }
+
+        // Continuous player race progress for accurate live P1..P12 standings
+        sim.totalProgress =
+          !sim.crossedInitialStart && sim.sampleIdx > n * 0.5
+            ? (sim.sampleIdx - n) / n
+            : (sim.lapCount - 1) + sim.sampleIdx / n;
+
+        // Rapid ~0.1s decay of collision camera micro-shake
+        pose.impactShake = Math.max(0, pose.impactShake - dt * 10.5);
+
+        // 12-Car Race Mode: step 11 AI cars, radar overtaking, 3-pass OBB separation, and slipstream
+        if (trackSessionModeRef.current === 'race' && aiCarsRef.current.length > 0) {
+          const raceStep = stepAiCarsAndCollisions({
+            dt,
+            now,
+            circuit: activeCircuit,
+            lightsOutFired: sim.lightsOutFired,
+            lightsOutTime: sim.lightsOutTime,
+            raceTotalLaps: raceTotalLapsRef.current,
+            playerPose: pose,
+            playerSampleIdx: sim.sampleIdx,
+            playerLateralOffset: closest.lateralOffset,
+            playerSpeed: tel.speed,
+            playerMoveDir: sim.moveDir,
+            playerTel: tel,
+            aiCars: aiCarsRef.current,
+          });
+          sim.inSlipstream = raceStep.inSlipstream;
+
+          // Trigger brief muffled impact thud + ~0.1s camera micro-shake on player contact
+          if (
+            raceStep.playerImpactIntensity > 0 &&
+            now - lastCollisionFeedbackTimeRef.current > 115
+          ) {
+            lastCollisionFeedbackTimeRef.current = now;
+            pose.impactShake = Math.min(1, 0.45 + raceStep.playerImpactIntensity * 0.55);
+            audioRef.current?.playCollisionThud(raceStep.playerImpactIntensity);
+          }
+
+          // Queue throttled orange-white contact sparks at OBB collision point
+          if (
+            raceStep.sparkBursts.length > 0 &&
+            now - lastSparkEmitTimeRef.current > 80 &&
+            collisionSparksRef.current.length < 12
+          ) {
+            lastSparkEmitTimeRef.current = now;
+            collisionSparksRef.current.push(...raceStep.sparkBursts);
+          }
+        } else {
+          sim.inSlipstream = false;
+        }
+      }
+
+      prevRacing = racing;
+      prevGear = tel.gear;
+
+      audioRef.current?.update(tel.rpm, tel.speed, tel.throttle, tel.gear);
+
+      uiSyncAccum += dt;
+      if (uiSyncAccum >= 0.032) {
+        uiSyncAccum = 0;
+        setHudTelemetry({ ...tel });
+        if (trackRunActiveRef.current) {
+          const sim = trackSimRef.current;
+          const pose = trackPoseRef.current;
+          const isRace = trackSessionModeRef.current === 'race';
+          const liveStandings = isRace
+            ? computeRaceStandings({
+                playerTeam: activeTeamRef.current,
+                playerPose: pose,
+                playerTotalProgress: sim.totalProgress,
+                playerFinished: sim.raceFinished,
+                playerFinishTimeMs: sim.raceTotalTimeMs,
+                aiCars: aiCarsRef.current,
+              })
+            : [];
+          setTrackRunHud({
+            active: true,
+            trackId: trackIdRef.current,
+            sessionMode: trackSessionModeRef.current,
+            raceTotalLaps: raceTotalLapsRef.current,
+            camMode: trackCamModeRef.current,
+            gearMode: sim.gearMode,
+            startPhase: sim.startPhase,
+            startLightsLit: sim.startLightsLit,
+            reactionMs: sim.reactionMs,
+            isOffTrack: sim.isOffTrack,
+            inSlipstream: sim.inSlipstream,
+            lapCount: sim.lapCount,
+            currentLapMs: sim.currentLapMs,
+            bestLapMs: sim.bestLapMs,
+            carX: pose.x,
+            carZ: pose.z,
+            carHeading: pose.heading,
+            playerGridSlot: sim.playerGridSlot,
+            standings: liveStandings,
+            raceFinished: sim.raceFinished,
+            raceFinishPosition: sim.raceFinishPosition,
+            raceTotalTimeMs: sim.raceTotalTimeMs,
+          });
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  // Upload custom 1024x1024 livery file ONLY for the currently active team & persist to IndexedDB
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!file.type.startsWith('image/')) return;
+      const teamId = activeTeam.id;
+      const baseFilename = file.name.replace(/\.[^/.]+$/, '');
+      const applyUploadedUrl = (resolvedUrl: string) => {
+        const newItem: LiveryItem = {
+          id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          teamId,
+          url: resolvedUrl,
+          name: baseFilename || '自定义涂装',
+          filename: file.name,
+          driverId: null,
+          isCustom: true,
+        };
+        setLiveriesByTeam((prev) => ({
+          ...prev,
+          [teamId]: [...(prev[teamId] ?? []), newItem],
+        }));
+        setTeamLiveries((prev) => ({
+          ...prev,
+          [teamId]: {
+            ...(prev[teamId] ?? { url: null, name: '', finish: 'gloss' }),
+            liveryId: newItem.id,
+            url: resolvedUrl,
+            name: newItem.name,
+            driverId: null,
+          },
+        }));
+      };
+
+      try {
+        const dataUrl = await fileToOptimizedDataUrl(file);
+        applyUploadedUrl(dataUrl);
+      } catch {
+        const reader = new FileReader();
+        reader.onload = () => applyUploadedUrl(String(reader.result));
+        reader.readAsDataURL(file);
+      }
+    },
+    [activeTeam.id]
+  );
+
+  const handleSelectLiveryItem = useCallback(
+    (item: LiveryItem) => {
+      const teamId = activeTeam.id;
+      setTeamLiveries((prev) => ({
+        ...prev,
+        [teamId]: {
+          ...(prev[teamId] ?? { url: null, name: '', finish: 'gloss' }),
+          liveryId: item.id,
+          url: item.url,
+          name: item.name,
+          driverId: item.driverId ?? null,
+        },
+      }));
+    },
+    [activeTeam.id]
+  );
+
+  const handleSelectLiveryPreset = useCallback(
+    (url: string | null, name: string) => {
+      const teamId = activeTeam.id;
+      setTeamLiveries((prev) => ({
+        ...prev,
+        [teamId]: {
+          ...(prev[teamId] ?? { url: null, name: '', finish: 'gloss' }),
+          liveryId: null,
+          url,
+          name,
+          driverId: null,
+        },
+      }));
+    },
+    [activeTeam.id]
+  );
+
+  const handleRenameLivery = useCallback(
+    (liveryId: string, newName: string) => {
+      const teamId = activeTeam.id;
+      setLiveriesByTeam((prev) => ({
+        ...prev,
+        [teamId]: (prev[teamId] ?? []).map((item) =>
+          item.id === liveryId ? { ...item, name: newName } : item
+        ),
+      }));
+      setTeamLiveries((prev) => {
+        const cur = prev[teamId];
+        if (!cur || cur.liveryId !== liveryId) return prev;
+        return {
+          ...prev,
+          [teamId]: { ...cur, name: newName },
+        };
+      });
+    },
+    [activeTeam.id]
+  );
+
+  const handleBindLiveryDriver = useCallback(
+    (liveryId: string, driverId: string | null) => {
+      const teamId = activeTeam.id;
+      setLiveriesByTeam((prev) => ({
+        ...prev,
+        [teamId]: (prev[teamId] ?? []).map((item) =>
+          item.id === liveryId ? { ...item, driverId } : item
+        ),
+      }));
+      setTeamLiveries((prev) => {
+        const cur = prev[teamId];
+        const targetItem = (liveriesByTeamRef.current[teamId] ?? []).find(
+          (i) => i.id === liveryId
+        );
+        if (
+          !cur ||
+          (cur.liveryId !== liveryId &&
+            (!targetItem || cur.url !== targetItem.url))
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [teamId]: { ...cur, liveryId, driverId },
+        };
+      });
+    },
+    [activeTeam.id]
+  );
+
+  const handleDeleteLivery = useCallback(
+    (liveryId: string) => {
+      const teamId = activeTeam.id;
+      const currentList = liveriesByTeamRef.current[teamId] ?? [];
+      const deletedItem = currentList.find((i) => i.id === liveryId);
+      const remaining = currentList.filter((i) => i.id !== liveryId);
+
+      setLiveriesByTeam((prev) => ({
+        ...prev,
+        [teamId]: remaining,
+      }));
+
+      setTeamLiveries((prev) => {
+        const cur = prev[teamId];
+        if (!cur) return prev;
+        const wasEquipped =
+          cur.liveryId === liveryId ||
+          (deletedItem && cur.url === deletedItem.url);
+        if (!wasEquipped) return prev;
+
+        const nextFirst = remaining[0];
+        return {
+          ...prev,
+          [teamId]: nextFirst
+            ? {
+                liveryId: nextFirst.id,
+                url: nextFirst.url,
+                name: nextFirst.name,
+                finish: cur.finish,
+                driverId: nextFirst.driverId ?? null,
+              }
+            : {
+                liveryId: null,
+                url: null,
+                name: '素车白底（空白基础贴图）',
+                finish: cur.finish,
+                driverId: null,
+              },
+        };
+      });
+    },
+    [activeTeam.id]
+  );
+
+  const handleChangeFinish = useCallback(
+    (finish: PaintFinish) => {
+      const teamId = activeTeam.id;
+      setTeamLiveries((prev) => ({
+        ...prev,
+        [teamId]: {
+          ...(prev[teamId] ?? { url: null, name: '素车白底（空白基础贴图）', finish: 'gloss' }),
+          finish,
+        },
+      }));
+    },
+    [activeTeam.id]
+  );
+
+  // Carousel mode pointer drag / touch swipe handlers
+  const handleCanvasPointerDown = (e: React.PointerEvent) => {
+    if (mode !== 'carousel' || teamManagerOpen) return;
+    pointerDownRef.current = { x: e.clientX, active: true };
+    wasDraggingRef.current = false;
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent) => {
+    if (mode !== 'carousel' || teamManagerOpen || !pointerDownRef.current.active) return;
+    const dx = e.clientX - pointerDownRef.current.x;
+    if (Math.abs(dx) > 14) {
+      wasDraggingRef.current = true;
+    }
+    if (Math.abs(dx) >= 64) {
+      handleStepTeam(dx < 0 ? 1 : -1);
+      pointerDownRef.current.x = e.clientX;
+    }
+  };
+
+  const handleCanvasPointerUp = () => {
+    pointerDownRef.current.active = false;
+    window.setTimeout(() => {
+      wasDraggingRef.current = false;
+    }, 60);
+  };
+
+  const handleCanvasWheel = (e: React.WheelEvent) => {
+    if (mode !== 'carousel' || drawerOpen || teamManagerOpen) return;
+    const now = performance.now();
+    if (now - wheelCooldownRef.current < 240) return;
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(delta) < 18) return;
+    wheelCooldownRef.current = now;
+    handleStepTeam(delta > 0 ? 1 : -1);
+  };
+
+  // Full-window drag & drop support
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (!isDraggingFile) setIsDraggingFile(true);
+  };
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget === e.target) {
+      setIsDraggingFile(false);
+    }
+  };
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      handleUploadFile(file);
+    }
+  };
+
+  return (
+    <div
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative h-screen w-screen overflow-hidden transition-[background] duration-700"
+      style={{
+        background: `radial-gradient(ellipse 85% 65% at 50% 34%, ${activeTeam.bgTop} 0%, ${activeTeam.bgBottom} 76%, #010203 100%)`,
+      }}
+    >
+      {/* ==================== GIANT CENTERED SHOWROOM TYPOGRAPHY ==================== */}
+      {!trackRunActive && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-x-0 top-[24%] -translate-y-1/2 z-0 flex items-center justify-center overflow-hidden px-4"
+        >
+          <h1
+            key={activeTeam.id}
+            className={`font-display font-black uppercase tracking-[0.14em] text-center whitespace-nowrap leading-none select-none transition-all duration-700 ${
+              hudTelemetry.isRacing
+                ? 'scale-105 opacity-30 blur-[1px]'
+                : 'scale-100 opacity-100 blur-0'
+            }`}
+            style={{
+              fontSize:
+                activeTeam.backdropText.length > 9
+                  ? 'clamp(2.4rem, 9.8vw, 10.2rem)'
+                  : 'clamp(3.6rem, 13.5vw, 13.5rem)',
+              background: `linear-gradient(180deg, ${activeTeam.accentHex}44 0%, rgba(255,255,255,0.16) 45%, rgba(255,255,255,0.015) 100%)`,
+              WebkitBackgroundClip: 'text',
+              WebkitTextFillColor: 'transparent',
+            }}
+          >
+            {activeTeam.backdropText}
+          </h1>
+        </div>
+      )}
+
+      {/* ==================== 3D WEBGL SHOWROOM CANVAS ==================== */}
+      <div
+        className={`relative z-10 h-full w-full ${
+          mode === 'carousel' ? 'touch-pan-y cursor-grab active:cursor-grabbing' : ''
+        }`}
+        onPointerDown={handleCanvasPointerDown}
+        onPointerMove={handleCanvasPointerMove}
+        onPointerUp={handleCanvasPointerUp}
+        onPointerCancel={handleCanvasPointerUp}
+        onWheel={handleCanvasWheel}
+      >
+        <ShowroomScene
+          mode={mode}
+          teams={teams}
+          virtualIndex={virtualIndex}
+          activeTeam={activeTeam}
+          teamLiveries={teamLiveries}
+          activePreset={activePreset}
+          presetTrigger={presetTrigger}
+          showDriver={showDriver}
+          tireCompound={tireCompound}
+          steerAngleDeg={steerAngleDeg}
+          windTunnelEnabled={windTunnelEnabled}
+          trackRunActive={trackRunActive}
+          trackId={trackId}
+          trackSessionMode={trackSessionMode}
+          trackCamMode={trackCamMode}
+          trackStartLightsLit={trackStartLightsLit}
+          trackPoseRef={trackPoseRef}
+          collisionSparksRef={collisionSparksRef}
+          aiCars={aiCars}
+          aiCarsRef={aiCarsRef}
+          captureCanvasRef={captureCanvasRef}
+          telemetryRef={telemetryRef}
+          wasDraggingRef={wasDraggingRef}
+          onStepTeam={handleStepTeam}
+          onEnterDetail={handleEnterDetail}
+        />
+      </div>
+
+      {/* ==================== DUAL-MODE CINEMA HUD OVERLAY ==================== */}
+      <ShowroomHUD
+        mode={mode}
+        teams={teams}
+        activeTeam={activeTeam}
+        activeLivery={activeLivery}
+        activeTeamLiveries={activeTeamLiveryList}
+        activePreset={activePreset}
+        telemetry={hudTelemetry}
+        isMuted={isMuted}
+        drawerOpen={drawerOpen}
+        tireCompound={tireCompound}
+        steerAngleDeg={steerAngleDeg}
+        windTunnelEnabled={windTunnelEnabled}
+        photoMode={photoMode}
+        launchState={launchState}
+        trackRunHud={trackRunHud}
+        onStepTeam={handleStepTeam}
+        onJumpToTeam={handleJumpToTeam}
+        onEnterDetail={handleEnterDetail}
+        onBackToCarousel={handleBackToCarousel}
+        onOpenTeamManager={() => {
+          setDrawerOpen(false);
+          setTeamModalViewMode('all');
+          setTeamManagerOpen(true);
+        }}
+        onOpenCurrentTeamManager={() => {
+          setDrawerOpen(false);
+          setTeamModalViewMode('current');
+          setTeamManagerOpen(true);
+        }}
+        onSelectLiveryItem={handleSelectLiveryItem}
+        onRenameLivery={handleRenameLivery}
+        onBindLiveryDriver={handleBindLiveryDriver}
+        onDeleteLivery={handleDeleteLivery}
+        onUploadFile={handleUploadFile}
+        onSelectPreset={(id) => {
+          setActivePreset(id);
+          setPresetTrigger((n) => n + 1);
+        }}
+        onChangeTireCompound={setTireCompound}
+        onChangeSteerAngle={setSteerAngleDeg}
+        onToggleWindTunnel={() => setWindTunnelEnabled((w) => !w)}
+        onStartLaunchChallenge={handleStartLaunchChallenge}
+        onExitLaunchChallenge={handleExitLaunchChallenge}
+        onStartTrackRun={handleStartTrackRun}
+        onSelectTrack={handleSelectTrack}
+        onSelectSessionMode={handleSelectSessionMode}
+        onSelectRaceLaps={handleSelectRaceLaps}
+        onRestartTrackRun={handleRestartTrackRun}
+        onExitTrackRun={handleExitTrackRun}
+        onToggleTrackCam={handleToggleTrackCam}
+        onToggleTrackGearMode={handleToggleTrackGearMode}
+        onToggleDrs={handleToggleDrs}
+        onTogglePhotoMode={() => {
+          setDrawerOpen(false);
+          setPhotoMode((p) => !p);
+        }}
+        onExportPoster={handleExportPoster}
+        onToggleMute={() => setIsMuted((m) => !m)}
+        onToggleDrawer={() => setDrawerOpen((o) => !o)}
+        onRaceStart={handleRaceStart}
+        onRaceEnd={handleRaceEnd}
+      />
+
+      {/* ==================== PER-TEAM STUDIO SETTINGS DRAWER ==================== */}
+      <StudioDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        activeTeam={activeTeam}
+        activeLivery={activeLivery}
+        showDriver={showDriver}
+        onToggleDriver={() => setShowDriver((v) => !v)}
+        onUploadFile={handleUploadFile}
+        onSelectLiveryPreset={handleSelectLiveryPreset}
+        onChangeFinish={handleChangeFinish}
+      />
+
+      {/* ==================== F1 TEAM DOSSIER & DRIVER LINEUP MODAL ==================== */}
+      <TeamManagerModal
+        open={teamManagerOpen}
+        initialViewMode={teamModalViewMode}
+        teams={teams}
+        activeTeamId={activeTeam.id}
+        overLimitDetected={overLimitDetected}
+        onClose={() => setTeamManagerOpen(false)}
+        onAddTeam={handleAddTeam}
+        onUpdateTeam={handleUpdateTeam}
+        onDeleteTeam={handleDeleteTeam}
+        onJumpToTeamId={handleJumpToTeamId}
+        onSyncDefaultDrivers={handleSyncDefaultDrivers}
+        onResetDefaults={() => {
+          void handleResetDefaultGarage();
+        }}
+      />
+
+      {/* Non-destructive Toast Warning if IndexedDB already had > MAX_TEAMS (20) records */}
+      {overLimitDetected && !overLimitToastDismissed && !teamManagerOpen && (
+        <div className="fixed bottom-4 right-4 z-40 flex max-w-sm items-start gap-2.5 rounded-2xl border border-amber-400/40 bg-[#0a0d14]/95 px-4 py-3 text-xs text-amber-200 shadow-2xl backdrop-blur-xl">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div className="flex-1">
+            检测到本地 IndexedDB 存有 <strong>{teams.length}</strong> 支车队（超出上限 {MAX_TEAMS} 支），已完整保留全部数据，仅限制继续新增。
+          </div>
+          <button
+            type="button"
+            onClick={() => setOverLimitToastDismissed(true)}
+            className="text-white/50 hover:text-white cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* ==================== FULLSCREEN DRAG & DROP OVERLAY ==================== */}
+      {isDraggingFile && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md">
+          <div
+            className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed px-12 py-10 text-center"
+            style={{ borderColor: activeTeam.accentHex }}
+          >
+            <Upload className="h-10 w-10" style={{ color: activeTeam.accentHex }} />
+            <div className="font-display text-lg font-bold tracking-[0.18em] text-white">
+              释放上传至 {activeTeam.backdropText}
+            </div>
+            <div className="text-xs text-white/60">
+              支持 PNG / JPG（1024×1024），仅应用到当前车队并自动保存
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
