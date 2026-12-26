@@ -14,8 +14,28 @@ export const SCANNED_LIVERY_URL_BY_KEY: Record<string, string> = {
   ...scannedModules,
 };
 
+// Stable "<teamId>/<filename.ext>" lookup keyed independently of Vite's asset URL/path
+// hashing, so the built-in default driver binding survives any production asset renaming.
+const DEFAULT_DRIVER_BY_RELATIVE_KEY: Record<string, string | null> = {};
+for (const [fullPath, driverId] of Object.entries(DEFAULT_BUILTIN_LIVERY_DRIVERS)) {
+  const relKey = fullPath.replace(/^\/?src\/assets\/liveries\//i, '');
+  DEFAULT_DRIVER_BY_RELATIVE_KEY[relKey.toLowerCase()] = driverId;
+}
+
+export function getBuiltinLiveryDefaultDriver(
+  teamId: string,
+  rawFilename: string
+): string | null {
+  return (
+    DEFAULT_DRIVER_BY_RELATIVE_KEY[`${teamId}/${rawFilename}`.toLowerCase()] ?? null
+  );
+}
+
 function buildTeamLiveryRegistry(): Record<string, LiveryItem[]> {
-  const groupedPaths: Record<string, { path: string; url: string; filename: string }[]> = {};
+  const groupedPaths: Record<
+    string,
+    { path: string; url: string; filename: string; rawFile: string }[]
+  > = {};
 
   for (const team of DEFAULT_TEAMS) {
     groupedPaths[team.id] = [];
@@ -35,6 +55,7 @@ function buildTeamLiveryRegistry(): Record<string, LiveryItem[]> {
       path: fullPath,
       url: resolvedUrl,
       filename,
+      rawFile,
     });
   }
 
@@ -54,7 +75,7 @@ function buildTeamLiveryRegistry(): Record<string, LiveryItem[]> {
       url: entry.url,
       name: `涂装 ${idx + 1}`,
       filename: entry.filename,
-      driverId: DEFAULT_BUILTIN_LIVERY_DRIVERS[entry.path] ?? null,
+      driverId: getBuiltinLiveryDefaultDriver(teamId, entry.rawFile),
       builtinKey: entry.path,
       isCustom: false,
     }));

@@ -1743,19 +1743,16 @@ export function App() {
             const effectiveTurnRate = Math.min(demandedTurnRate, gripMaxTurnRate);
             pose.heading += Math.sign(sim.steerInput) * effectiveTurnRate * dt;
 
-            // High-speed cornering tyre scrub & understeer overload drag (strictly 0 when |steerInput| <= 0.16 on straights)
+            // High-speed cornering understeer-overload drag (strictly 0 when |steerInput| <= 0.16 on straights,
+            // and 0 in clean at-limit cornering so the player's grip curve isn't double-penalised vs the AI)
             if (absSteer > 0.16 && tel.speed > 72) {
-              const actualLatAccel = effectiveTurnRate * speedMs;
               const understeerOverload = Math.max(
                 0,
                 demandedTurnRate / Math.max(0.1, gripMaxTurnRate) - 0.94
               );
-              const cornerLoadNorm = Math.max(0, (actualLatAccel - 17.5) / 31.0);
               const steerBlend = Math.min(1, (absSteer - 0.16) / 0.45);
               const cornerScrubDecel =
-                (cornerLoadNorm * cornerLoadNorm * 24.0 +
-                  Math.min(1.6, understeerOverload) * 56.0) *
-                steerBlend;
+                Math.min(1.6, understeerOverload) * 56.0 * steerBlend;
               tel.speed = Math.max(72, tel.speed - cornerScrubDecel * dt);
 
               // Subtle front-tyre scrub haptic tick on gamepad when pushing deep into understeer

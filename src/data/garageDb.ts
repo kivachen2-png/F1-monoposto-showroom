@@ -11,6 +11,7 @@ import {
 } from './defaultTeams';
 import {
   cloneDefaultLiveriesByTeam,
+  getBuiltinLiveryDefaultDriver,
   SCANNED_LIVERY_URL_BY_KEY,
   TEAM_SCANNED_LIVERIES,
 } from './liveryRegistry';
@@ -156,12 +157,23 @@ function hydrateLiveriesUrls(
         item.builtinKey && SCANNED_LIVERY_URL_BY_KEY[item.builtinKey]
           ? SCANNED_LIVERY_URL_BY_KEY[item.builtinKey]
           : item.url;
+      const rawFilename = item.builtinKey
+        ? (item.builtinKey.split('/').pop() ?? '')
+        : '';
+      const defaultDriverId = item.builtinKey
+        ? getBuiltinLiveryDefaultDriver(team.id, rawFilename)
+        : null;
+      const storedDriverId =
+        item.driverId && validDriverIds.has(item.driverId) ? item.driverId : null;
       return {
         ...item,
         teamId: team.id,
         url: resolvedUrl,
         driverId:
-          item.driverId && validDriverIds.has(item.driverId) ? item.driverId : null,
+          storedDriverId ??
+          (defaultDriverId && validDriverIds.has(defaultDriverId)
+            ? defaultDriverId
+            : null),
       };
     });
   }
