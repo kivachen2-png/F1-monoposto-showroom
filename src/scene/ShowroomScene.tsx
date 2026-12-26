@@ -25,6 +25,10 @@ import { AeroWindTunnel } from './AeroWindTunnel';
 import { WindTunnelFX } from './WindTunnelFX';
 import { CollisionSparksFX } from './CollisionSparksFX';
 import { TrackCircuitMesh } from '../track/TrackCircuitMesh';
+import {
+  GamepadRuntimeState,
+  pollGamepadInFrame,
+} from '../track/gamepadInput';
 import { TeamConfig, wrapTeamIndex } from '../data/teams';
 import {
   AiCarState,
@@ -65,6 +69,13 @@ interface ShowroomSceneProps {
   captureCanvasRef: React.MutableRefObject<(() => string | null) | null>;
   telemetryRef: React.MutableRefObject<TelemetryState>;
   wasDraggingRef: React.MutableRefObject<boolean>;
+  gamepadInputRef: React.MutableRefObject<GamepadRuntimeState>;
+  gamepadThrottleBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  gamepadBrakeBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  onGamepadConnectionChange: (connected: boolean) => void;
+  onGamepadToggleDrs: () => void;
+  onGamepadToggleGear: () => void;
+  onGamepadRestart: () => void;
   onStepTeam: (delta: number) => void;
   onEnterDetail: () => void;
 }
@@ -88,6 +99,62 @@ const CanvasCaptureBridge: React.FC<{
       captureCanvasRef.current = null;
     };
   }, [gl, captureCanvasRef]);
+  return null;
+};
+
+/**
+ * Polls `navigator.getGamepads()` directly inside R3F `useFrame` (zero per-frame React `setState`)
+ * and mutates the HUD throttle/brake linear indicator bar widths via DOM refs.
+ */
+const TrackGamepadPoller: React.FC<{
+  trackRunActive: boolean;
+  gamepadInputRef: React.MutableRefObject<GamepadRuntimeState>;
+  gamepadThrottleBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  gamepadBrakeBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  onConnectionChange: (connected: boolean) => void;
+  onToggleDrs: () => void;
+  onToggleGear: () => void;
+  onRestart: () => void;
+}> = ({
+  trackRunActive,
+  gamepadInputRef,
+  gamepadThrottleBarRef,
+  gamepadBrakeBarRef,
+  onConnectionChange,
+  onToggleDrs,
+  onToggleGear,
+  onRestart,
+}) => {
+  const callbacksRef = useRef({
+    onToggleDrs,
+    onToggleGear,
+    onRestart,
+    onConnectionDetected: onConnectionChange,
+  });
+  callbacksRef.current.onToggleDrs = onToggleDrs;
+  callbacksRef.current.onToggleGear = onToggleGear;
+  callbacksRef.current.onRestart = onRestart;
+  callbacksRef.current.onConnectionDetected = onConnectionChange;
+
+  useFrame(() => {
+    pollGamepadInFrame(
+      gamepadInputRef.current,
+      trackRunActive,
+      callbacksRef.current
+    );
+
+    if (trackRunActive) {
+      const throttleEl = gamepadThrottleBarRef.current;
+      if (throttleEl) {
+        throttleEl.style.width = `${(gamepadInputRef.current.throttle * 100).toFixed(1)}%`;
+      }
+      const brakeEl = gamepadBrakeBarRef.current;
+      if (brakeEl) {
+        brakeEl.style.width = `${(gamepadInputRef.current.brake * 100).toFixed(1)}%`;
+      }
+    }
+  });
+
   return null;
 };
 
@@ -892,6 +959,13 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
   captureCanvasRef,
   telemetryRef,
   wasDraggingRef,
+  gamepadInputRef,
+  gamepadThrottleBarRef,
+  gamepadBrakeBarRef,
+  onGamepadConnectionChange,
+  onGamepadToggleDrs,
+  onGamepadToggleGear,
+  onGamepadRestart,
   onStepTeam,
   onEnterDetail,
 }) => {
@@ -910,6 +984,16 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
       className="w-full h-full"
     >
       <CanvasCaptureBridge captureCanvasRef={captureCanvasRef} />
+      <TrackGamepadPoller
+        trackRunActive={trackRunActive}
+        gamepadInputRef={gamepadInputRef}
+        gamepadThrottleBarRef={gamepadThrottleBarRef}
+        gamepadBrakeBarRef={gamepadBrakeBarRef}
+        onConnectionChange={onGamepadConnectionChange}
+        onToggleDrs={onGamepadToggleDrs}
+        onToggleGear={onGamepadToggleGear}
+        onRestart={onGamepadRestart}
+      />
       {/* Dynamic Smoothly-Interpolated Team Studio Lighting & Floor */}
       <TeamAtmosphereRig
         activeTeam={activeTeam}

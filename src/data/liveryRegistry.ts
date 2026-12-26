@@ -1,4 +1,4 @@
-import { DEFAULT_TEAMS } from './defaultTeams';
+import { DEFAULT_BUILTIN_LIVERY_DRIVERS, DEFAULT_TEAMS } from './defaultTeams';
 import { LiveryItem } from '../types';
 
 /**
@@ -54,7 +54,7 @@ function buildTeamLiveryRegistry(): Record<string, LiveryItem[]> {
       url: entry.url,
       name: `涂装 ${idx + 1}`,
       filename: entry.filename,
-      driverId: null,
+      driverId: DEFAULT_BUILTIN_LIVERY_DRIVERS[entry.path] ?? null,
       builtinKey: entry.path,
       isCustom: false,
     }));

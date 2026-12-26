@@ -6,7 +6,9 @@ import {
   ArrowUp,
   Check,
   Database,
+  Download,
   Eye,
+  Gauge,
   GripVertical,
   ImagePlus,
   Palette,
@@ -20,14 +22,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  clampRating0To10,
   COUNTRY_OPTIONS,
+  DEFAULT_CAR_SPEED,
+  DEFAULT_DRIVER_SKILL,
   deriveDriverShortCode,
   deriveTeamPaletteFromAccent,
   formatCountryShort,
   MAX_TEAMS,
   TeamConfig,
 } from '../data/teams';
-import { DriverProfile } from '../types';
+import { DriverProfile, LiveryItem } from '../types';
 import { TeamLogoBadge } from './TeamLogoBadge';
 
 export type TeamModalViewMode = 'all' | 'current';
@@ -36,6 +41,7 @@ interface TeamManagerModalProps {
   open: boolean;
   initialViewMode?: TeamModalViewMode;
   teams: TeamConfig[];
+  liveriesByTeam: Record<string, LiveryItem[]>;
   activeTeamId: string;
   overLimitDetected: boolean;
   onClose: () => void;
@@ -59,6 +65,24 @@ const PRESET_SWATCHES = [
   '#D4AF37',
   '#A855F7',
 ];
+
+function getCarSpeedTierLabel(speed: number): string {
+  if (speed < 2) return '拖拉机';
+  if (speed < 4) return 'GP2引擎';
+  if (speed < 6) return '买菜车';
+  if (speed < 8) return '地球车';
+  if (speed < 10) return '争冠车';
+  return '火星车';
+}
+
+function getDriverSkillTierLabel(skill: number): string {
+  if (skill < 2) return '移动路障';
+  if (skill < 4) return '太子爷';
+  if (skill < 6) return '围场公务员';
+  if (skill < 8) return '拿分机器';
+  if (skill < 10) return '冠军相';
+  return '外星人';
+}
 
 function logoFileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -97,6 +121,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
   open,
   initialViewMode = 'all',
   teams,
+  liveriesByTeam,
   activeTeamId,
   overLimitDetected,
   onClose,
@@ -111,6 +136,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
   const [viewMode, setViewMode] = useState<TeamModalViewMode>(initialViewMode);
   const [confirmReset, setConfirmReset] = useState(false);
   const [driverSyncDone, setDriverSyncDone] = useState(false);
+  const [exportDone, setExportDone] = useState(false);
   const [dragDriverIdx, setDragDriverIdx] = useState<number | null>(null);
   const [dragOverDriverIdx, setDragOverDriverIdx] = useState<number | null>(null);
   const [inputFocusedDriverId, setInputFocusedDriverId] = useState<string | null>(
@@ -124,6 +150,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
       setViewMode(initialViewMode);
       setConfirmReset(false);
       setDriverSyncDone(false);
+      setExportDone(false);
     }
   }, [open, activeTeamId, initialViewMode]);
 
@@ -169,6 +196,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
       backdropText: `TEAM ${nextNum}`,
       countryCode: 'GBR',
       logoDataUrl: null,
+      carSpeed: DEFAULT_CAR_SPEED,
       drivers: [
         {
           id: `${id}-drv1`,
@@ -176,6 +204,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
           shortCode: 'DR1',
           number: String((nextNum * 2 + 7) % 99 || 11),
           countryCode: 'GBR',
+          driverSkill: 7.5,
         },
         {
           id: `${id}-drv2`,
@@ -183,6 +212,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
           shortCode: 'DR2',
           number: String((nextNum * 2 + 8) % 99 || 12),
           countryCode: 'ITA',
+          driverSkill: DEFAULT_DRIVER_SKILL,
         },
       ],
     };
@@ -221,6 +251,7 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
       shortCode: `DR${Math.min(9, nextSeat)}`,
       number: String(10 + nextSeat),
       countryCode: selectedTeam.countryCode || 'GBR',
+      driverSkill: DEFAULT_DRIVER_SKILL,
     };
     patchSelectedTeam({
       drivers: [...selectedTeam.drivers, newDriver],
@@ -259,6 +290,63 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
     const [moved] = next.splice(fromIdx, 1);
     next.splice(toIdx, 0, moved);
     patchSelectedTeam({ drivers: next });
+  };
+
+  const handleExportDefaultConfig = () => {
+    const exportedTeams = teams.map((t) => ({
+      id: t.id,
+      name: t.name,
+      code: t.code,
+      backdropText: t.backdropText,
+      accentHex: t.accentHex,
+      countryCode: t.countryCode,
+      carSpeed: clampRating0To10(t.carSpeed, DEFAULT_CAR_SPEED),
+      drivers: t.drivers.map((d) => ({
+        id: d.id,
+        name: d.name,
+        shortCode: deriveDriverShortCode(d.name, d.shortCode),
+        number: d.number,
+        countryCode: d.countryCode,
+        driverSkill: clampRating0To10(d.driverSkill, DEFAULT_DRIVER_SKILL),
+      })),
+    }));
+
+    const builtinLiveries = teams.flatMap((t) => {
+      const list = liveriesByTeam[t.id] ?? [];
+      return list
+        .filter(
+          (item) =>
+            !item.isCustom &&
+            !(typeof item.url === 'string' && item.url.startsWith('data:'))
+        )
+        .map((item) => ({
+          id: item.id,
+          teamId: item.teamId,
+          name: item.name,
+          driverId: item.driverId ?? null,
+        }));
+    });
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      teams: exportedTeams,
+      builtinLiveries,
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'teams-config.json';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    setExportDone(true);
+    window.setTimeout(() => setExportDone(false), 1800);
   };
 
   return (
@@ -428,6 +516,10 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
                         <span>{formatCountryShort(t.countryCode)}</span>
                         <span>·</span>
                         <span>{t.drivers.length} 车手</span>
+                        <span>·</span>
+                        <span className="text-white/65 tabular-nums">
+                          ⚡{clampRating0To10(t.carSpeed, DEFAULT_CAR_SPEED).toFixed(1)}
+                        </span>
                       </div>
                     </div>
 
@@ -660,6 +752,86 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Team Hardware Performance Slider: 车队速度 (0-10) */}
+                {(() => {
+                  const carSpeedVal = clampRating0To10(
+                    selectedTeam.carSpeed,
+                    DEFAULT_CAR_SPEED
+                  );
+                  const carSpeedPct = (carSpeedVal / 10) * 100;
+                  const tierLabel = getCarSpeedTierLabel(carSpeedVal);
+                  return (
+                    <div className="rounded-xl border border-white/12 bg-black/45 p-3.5 backdrop-blur-md">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Gauge
+                            className="h-4 w-4 shrink-0"
+                            style={{ color: selectedTeam.accentHex }}
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-white">
+                              车队速度 (0–10)
+                            </div>
+                            <div className="text-[10px] text-white/45">
+                              按比例驱动正赛 AI 直道极速、DRS/尾流上限、出弯牵引与弯道抓地力
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="rounded-full border px-2.5 py-0.5 font-tech text-[10px] font-semibold tracking-wider"
+                            style={{
+                              borderColor: `${selectedTeam.accentHex}66`,
+                              backgroundColor: `${selectedTeam.accentHex}1F`,
+                              color: '#ffffff',
+                            }}
+                          >
+                            {tierLabel}
+                          </span>
+                          <span
+                            className="min-w-[54px] text-right font-display text-sm font-black tabular-nums"
+                            style={{ color: selectedTeam.accentHex }}
+                          >
+                            {carSpeedVal.toFixed(1)}
+                            <span className="ml-0.5 text-[10px] font-normal text-white/45">
+                              /10
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-3">
+                        <input
+                          type="range"
+                          min={0}
+                          max={10}
+                          step={0.5}
+                          value={carSpeedVal}
+                          onChange={(e) =>
+                            patchSelectedTeam({
+                              carSpeed: clampRating0To10(
+                                Number.parseFloat(e.target.value),
+                                DEFAULT_CAR_SPEED
+                              ),
+                            })
+                          }
+                          className="h-2 w-full cursor-pointer appearance-none rounded-full outline-none"
+                          style={{
+                            accentColor: selectedTeam.accentHex,
+                            background: `linear-gradient(90deg, ${selectedTeam.accentHex} 0%, ${selectedTeam.accentHex} ${carSpeedPct}%, rgba(255,255,255,0.12) ${carSpeedPct}%, rgba(255,255,255,0.12) 100%)`,
+                          }}
+                        />
+                        <div className="mt-1.5 flex items-center justify-between font-tech text-[10px] text-white/45">
+                          <span>0 拖拉机</span>
+                          <span>5 买菜车</span>
+                          <span>10 火星车</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
 
               {/* ==================== SECTION 2: DRIVER LINEUP (车手阵容) ==================== */}
@@ -938,6 +1110,88 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
                               </select>
                             </div>
                           </div>
+
+                          {/* Driver Skill & Aggression Slider: 车手水平 (0-10) */}
+                          {(() => {
+                            const skillVal = clampRating0To10(
+                              drv.driverSkill,
+                              DEFAULT_DRIVER_SKILL
+                            );
+                            const skillPct = (skillVal / 10) * 100;
+                            const skillTier = getDriverSkillTierLabel(skillVal);
+                            return (
+                              <div
+                                draggable={true}
+                                onDragStart={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                }}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  setInputFocusedDriverId(drv.id);
+                                }}
+                                onPointerUp={() => setInputFocusedDriverId(null)}
+                                onPointerCancel={() =>
+                                  setInputFocusedDriverId(null)
+                                }
+                                className="mt-2.5 flex flex-wrap sm:flex-nowrap items-center gap-2.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 backdrop-blur-sm"
+                              >
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[11px] font-medium text-white/85">
+                                    车手水平 (0–10)
+                                  </span>
+                                  <span className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.2 font-tech text-[9px] text-white/70">
+                                    {skillTier}
+                                  </span>
+                                </div>
+
+                                <div className="min-w-[140px] flex-1 flex items-center gap-2">
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={10}
+                                    step={0.5}
+                                    value={skillVal}
+                                    onFocus={() => setInputFocusedDriverId(drv.id)}
+                                    onBlur={() => setInputFocusedDriverId(null)}
+                                    onMouseDown={(e) => {
+                                      e.stopPropagation();
+                                      setInputFocusedDriverId(drv.id);
+                                    }}
+                                    onMouseUp={() => setInputFocusedDriverId(null)}
+                                    onTouchStart={(e) => {
+                                      e.stopPropagation();
+                                      setInputFocusedDriverId(drv.id);
+                                    }}
+                                    onTouchEnd={() => setInputFocusedDriverId(null)}
+                                    onChange={(e) =>
+                                      handlePatchDriver(drv.id, {
+                                        driverSkill: clampRating0To10(
+                                          Number.parseFloat(e.target.value),
+                                          DEFAULT_DRIVER_SKILL
+                                        ),
+                                      })
+                                    }
+                                    className="h-1.5 w-full cursor-pointer appearance-none rounded-full outline-none"
+                                    style={{
+                                      accentColor: selectedTeam.accentHex,
+                                      background: `linear-gradient(90deg, ${selectedTeam.accentHex} 0%, ${selectedTeam.accentHex} ${skillPct}%, rgba(255,255,255,0.13) ${skillPct}%, rgba(255,255,255,0.13) 100%)`,
+                                    }}
+                                  />
+                                </div>
+
+                                <span
+                                  className="w-12 shrink-0 text-right font-display text-xs font-black tabular-nums"
+                                  style={{ color: selectedTeam.accentHex }}
+                                >
+                                  {skillVal.toFixed(1)}
+                                  <span className="text-[9px] font-normal text-white/40">
+                                    /10
+                                  </span>
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}
@@ -1001,6 +1255,16 @@ export const TeamManagerModal: React.FC<TeamManagerModalProps> = ({
                 </button>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={handleExportDefaultConfig}
+              title="导出当前全部车队、车手评分及内置涂装绑定关系为 teams-config.json（自动过滤用户上传的 base64 大图）"
+              className="flex h-8 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.04] px-3 text-xs text-white/75 backdrop-blur-md transition hover:border-white/35 hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{exportDone ? '已导出 JSON' : '导出默认配置'}</span>
+            </button>
 
             <span className="hidden lg:flex items-center gap-1.5 font-tech text-[10px] tracking-wider text-emerald-300/70">
               <Database className="h-3 w-3" />

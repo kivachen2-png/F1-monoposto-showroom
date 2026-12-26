@@ -1,8 +1,16 @@
-import { TeamConfig } from '../data/teams';
+import {
+  clampRating0To10,
+  DEFAULT_CAR_SPEED,
+  DEFAULT_DRIVER_SKILL,
+  deriveDriverShortCode,
+  getBuiltinTeamDefaultSpeed,
+  TeamConfig,
+} from '../data/teams';
 import { TEAM_SCANNED_LIVERIES } from '../data/liveryRegistry';
 import {
   AiCarState,
   CollisionSparkBurst,
+  DriverProfile,
   LiveryItem,
   MAX_RACE_GRID_CARS,
   RaceLapTarget,
@@ -37,6 +45,38 @@ export interface RandomizedGridResult {
     lateralOffset: number;
   };
   aiCars: AiCarState[];
+}
+
+/**
+ * Resolves the active driver for an AI team in Grand Prix mode:
+ * 1) Driver explicitly bound to the team's currently selected livery (or first library livery);
+ * 2) Seat #1 driver (`team.drivers[0]`);
+ * 3) Fallback default rating if the team currently has 0 driver seats configured.
+ */
+function resolveAiActiveDriver(
+  team: TeamConfig,
+  teamSelection?: TeamLiveryState,
+  teamLibrary?: LiveryItem[]
+): DriverProfile | null {
+  const drivers = team.drivers;
+  if (!Array.isArray(drivers) || drivers.length === 0) return null;
+
+  let boundDriverId: string | null = teamSelection?.driverId ?? null;
+  if (!boundDriverId && teamSelection?.liveryId && teamLibrary) {
+    const matched = teamLibrary.find((item) => item.id === teamSelection.liveryId);
+    boundDriverId = matched?.driverId ?? null;
+  }
+  if (!boundDriverId && !teamSelection && teamLibrary?.[0]?.driverId) {
+    boundDriverId = teamLibrary[0].driverId;
+  }
+
+  if (boundDriverId) {
+    const bound = drivers.find((d) => d.id === boundDriverId);
+    if (bound) return bound;
+  }
+
+  // Default to #1 driver (seat index 0)
+  return drivers[0];
 }
 
 /**
@@ -77,18 +117,38 @@ export function createRandomizedRaceGrid(
   const aiCars: AiCarState[] = selectedRivals.map((team, idx) => {
     const gridSlot = slots[idx + 1];
     const p = getGridSlotPose(circuit, gridSlot);
-    const activeSkin = activeSelections?.[team.id]?.url;
-    const libraryFirst = liveriesByTeam?.[team.id]?.[0]?.url;
+    const teamSel = activeSelections?.[team.id];
+    const teamLib = liveriesByTeam?.[team.id];
+    const activeSkin = teamSel?.url;
+    const libraryFirst = teamLib?.[0]?.url;
     const scannedFirst = TEAM_SCANNED_LIVERIES[team.id]?.[0]?.url;
     const resolvedLivery =
       activeSkin !== undefined
         ? activeSkin
         : libraryFirst ?? scannedFirst ?? null;
 
-    // Competitive pace (~258..296 km/h top speed) so player can battle & overtake with slipstream/DRS
-    const basePace = 0.86 + Math.random() * 0.13;
-    const cornerSkill = 0.84 + Math.random() * 0.16;
-    const launchDelayMs = 110 + Math.random() * 290;
+    const carSpeed = clampRating0To10(
+      team.carSpeed,
+      getBuiltinTeamDefaultSpeed(team.id)
+    );
+    const chosenDriver = resolveAiActiveDriver(team, teamSel, teamLib);
+    const driverSkill = clampRating0To10(
+      chosenDriver?.driverSkill,
+      DEFAULT_DRIVER_SKILL
+    );
+    const driverShortCode = chosenDriver
+      ? deriveDriverShortCode(chosenDriver.name, chosenDriver.shortCode)
+      : team.code;
+
+    const carNorm = carSpeed * 0.1;
+    const skillNorm = driverSkill * 0.1;
+    // Subtle race-day micro-form variance (±0.6%) so equal-rated cars still battle organically
+    const paceJitter = (Math.random() - 0.5) * 0.012;
+    const basePace = 0.76 + carNorm * 0.28 + paceJitter;
+    const cornerSkill = 0.75 + skillNorm * 0.33;
+    // Higher-skill drivers react sharper to FIA Lights Out (~80..145ms at 10 vs ~245..390ms at 0)
+    const launchDelayMs =
+      245 - skillNorm * 165 + Math.random() * (145 - skillNorm * 80);
     const initialProgress = p.sampleIdx > n * 0.5 ? (p.sampleIdx - n) / n : p.sampleIdx / n;
 
     return {
@@ -106,6 +166,11 @@ export function createRandomizedRaceGrid(
       totalProgress: initialProgress,
       lateralOffset: p.lateralOffset,
       targetLane: p.lateralOffset,
+      carSpeed,
+      driverSkill,
+      driverShortCode,
+      overtakeHoldUntil: 0,
+      paceJitter,
       basePace,
       cornerSkill,
       launchDelayMs,
@@ -196,11 +261,42 @@ export interface RaceStepOutput {
   sparkBursts: CollisionSparkBurst[];
 }
 
+interface NearbyCarSlot {
+  fwdDist: number; // center-to-center forward meters along local track tangent
+  latPos: number;  // lateral position relative to track centerline
+  fwdSpeed: number;
+}
+
+interface SolverBody {
+  isPlayer: boolean;
+  aiIdx: number;
+  x: number;
+  z: number;
+  startX: number;
+  startZ: number;
+  heading: number;
+  signedSpeed: number; // km/h (+ forward, - reverse)
+}
+
+// Reusable module-level buffers for Safari 60/120fps GC safety (zero per-frame array/Set churn)
+const scratchNearby: NearbyCarSlot[] = [];
+const scratchBodies: SolverBody[] = [];
+const scratchHandledPairs = new Set<number>();
+
+function normalizeAngleRad(a: number): number {
+  let r = a;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
 /**
- * Steps all 11 AI cars with:
- * 1) Launch discipline (restrained 2.6s acceleration + holding staggered starting grid column)
- * 2) Forward radar (6-10m bumper gap + overtake lookahead) & side blind-spot check (overtake if clear, lift/brake if boxed in)
- * 3) 3-pass 2D rectangular OBB (5.42m x 1.95m) collision separation + soft momentum transfer + contact sparks
+ * Steps all AI cars dynamically driven by `carSpeed (0-10)` + `driverSkill (0-10)`:
+ * 1) Hardware pace (`carSpeed`): straight-line top speed (76%..104% of player + automatic straight DRS & slipstream),
+ *    power-unit acceleration & corner-exit traction, and aerodynamic cornering grip limit.
+ * 2) Driver craft (`driverSkill`): kinematic late-braking curve, apex speed & racing-line precision (vs running wide),
+ *    slipstream tucking, committed overtaking maneuvers, 1-move defense & wheel-to-wheel courage (vs early yielding).
+ * 3) 3-pass 2D rectangular OBB (5.42m x 1.95m) collision separation + skill-weighted side rub + contact sparks.
  */
 export function stepAiCarsAndCollisions(params: {
   dt: number;
@@ -234,79 +330,139 @@ export function stepAiCarsAndCollisions(params: {
   const samples = circuit.samples;
   const n = samples.length;
   const totalLen = circuit.totalLength;
-  const avgSegLen = totalLen / n;
-  const maxLaneOffset = TRACK_HALF_WIDTH - 2.35; // keep AI cleanly inside glowing track limits
+  const avgSegLen = Math.max(0.5, totalLen / n);
+  // Each sample's `curvature` measures |heading(i+3) - heading(i-3)| across 6 segments
+  const curvArcLen = Math.max(3.0, 6 * avgSegLen);
+  const maxLaneOffset = TRACK_HALF_WIDTH - 2.25; // keep AI cleanly inside glowing track limits
   const maxWallLat = TRACK_WALL_LIMIT - 0.25;
 
   const playerEffectiveFwdSpeed = playerMoveDir === 1 ? playerTel.speed : 0;
 
-  // ==================== 1. AI RADAR, LANE PLANNING & CAR-FOLLOWING ====================
+  // ==================== 1. AI RADAR, KINEMATIC BRAKING, OVERTAKING & WHEEL-TO-WHEEL ====================
+  let nearbyLen = 0;
+
   for (let i = 0; i < aiCars.length; i++) {
     const ai = aiCars[i];
 
-    // Hold stationary on grid until Lights Out + individual reaction time
+    // Hold stationary on grid until Lights Out + driver-skill reaction time
     if (!lightsOutFired || now - lightsOutTime < ai.launchDelayMs) {
       ai.speed = 0;
       continue;
     }
 
+    const carSpeed = clampRating0To10(ai.carSpeed, DEFAULT_CAR_SPEED);
+    const driverSkill = clampRating0To10(ai.driverSkill, DEFAULT_DRIVER_SKILL);
+    const carNorm = carSpeed * 0.1; // 0..1
+    const skillNorm = driverSkill * 0.1; // 0..1
+
     const elapsedLaunchSec = Math.max(0, (now - lightsOutTime - ai.launchDelayMs) / 1000);
-    const inLaunchPhase = elapsedLaunchSec < 2.6;
+    const inLaunchPhase = elapsedLaunchSec < 2.35;
     const gridColumnLane = ai.gridSlot % 2 === 0 ? -3.8 : 3.8;
 
     const sCurr = samples[ai.sampleIdx];
 
-    // Look ahead along centerline to judge upcoming corner sharpness
-    const sNear = samples[(ai.sampleIdx + 5) % n];
-    const sFar = samples[(ai.sampleIdx + 18) % n];
-    let turnDiff = sFar.heading - sNear.heading;
-    while (turnDiff > Math.PI) turnDiff -= Math.PI * 2;
-    while (turnDiff < -Math.PI) turnDiff += Math.PI * 2;
-    const absTurn = Math.abs(turnDiff);
-
-    let maxCurv = 0;
-    for (let k = 4; k <= 16; k += 3) {
-      const c = samples[(ai.sampleIdx + k) % n].curvature;
-      if (c > maxCurv) maxCurv = c;
-    }
-
-    // Base corner/straight target speed
-    const straightSpeed = (ai.finished ? 195 : 298) * ai.basePace;
-    const cornerPenalty = Math.min(1, Math.max(absTurn / 1.35, maxCurv / 0.28));
-    let targetSpeed =
-      straightSpeed - cornerPenalty * (straightSpeed - 108 * ai.cornerSkill);
-
-    // Build local radar snapshot of all nearby cars (Player + other 10 AI cars) in AI's local track frame
-    const nearby: {
-      fwdDist: number; // center-to-center forward meters along local track tangent
-      latPos: number;  // lateral position relative to track centerline
-      fwdSpeed: number;
-    }[] = [];
-
-    const pushIfNearby = (ox: number, oz: number, oFwdSpeed: number) => {
+    // Build local radar snapshot of all nearby cars (Player + rival AI cars) in AI's track frame
+    nearbyLen = 0;
+    const recordNearby = (ox: number, oz: number, oFwdSpeed: number) => {
       const dx = ox - ai.x;
       const dz = oz - ai.z;
-      if (dx * dx + dz * dz > 42 * 42) return;
+      if (dx * dx + dz * dz > 46 * 46) return;
       const fwdDist = dx * sCurr.tx + dz * sCurr.tz;
       const latPos = (ox - sCurr.x) * sCurr.nx + (oz - sCurr.z) * sCurr.nz;
-      nearby.push({ fwdDist, latPos, fwdSpeed: oFwdSpeed });
+      let slot = scratchNearby[nearbyLen];
+      if (!slot) {
+        slot = { fwdDist: 0, latPos: 0, fwdSpeed: 0 };
+        scratchNearby[nearbyLen] = slot;
+      }
+      slot.fwdDist = fwdDist;
+      slot.latPos = latPos;
+      slot.fwdSpeed = oFwdSpeed;
+      nearbyLen++;
     };
 
-    pushIfNearby(playerPose.x, playerPose.z, playerEffectiveFwdSpeed);
+    recordNearby(playerPose.x, playerPose.z, playerEffectiveFwdSpeed);
     for (let j = 0; j < aiCars.length; j++) {
       if (j === i) continue;
       const other = aiCars[j];
-      pushIfNearby(other.x, other.z, other.speed);
+      recordNearby(other.x, other.z, other.speed);
     }
 
-    // Check whether a candidate lateral lane is completely free of side-by-side or close-ahead traffic
+    // Hardware straight speed ratio: 0 -> ~76% player pace, 5 -> ~90%, 10 -> ~104%
+    const hwSpeedRatio = Math.max(0.74, 0.76 + carNorm * 0.28 + ai.paceJitter);
+
+    // Local curvature (1/R in m^-1) to detect straightaways vs cornering load
+    const nearCurvMax = Math.max(
+      sCurr.curvature,
+      samples[(ai.sampleIdx + 3) % n].curvature,
+      samples[(ai.sampleIdx + 6) % n].curvature
+    );
+    const kappaNear = nearCurvMax / curvArcLen;
+
+    // Aerodynamic + mechanical lateral cornering grip ceiling (m/s^2), calibrated to match player track physics
+    const carGripFactor = 0.65 + carNorm * 0.43; // 0.65 .. 1.08
+    const driverCornerFactor = 0.75 + skillNorm * 0.33; // 0.75 .. 1.08
+    const maxLatAccelMs2 = 120.0 * carGripFactor * driverCornerFactor;
+
+    // Kinematic braking lookahead: higher driverSkill brakes MUCH later & harder into hairpins/90° corners
+    const planBrakeMs2 = 12.5 + skillNorm * 11.2; // 12.5 m/s^2 (early cautious) -> 23.7 m/s^2 (late-braking demon)
+    let cornerSpeedCap = 420;
+    for (let k = 0; k <= 26; k += 2) {
+      const c = samples[(ai.sampleIdx + k) % n].curvature;
+      const kappa = c / curvArcLen;
+      if (kappa > 0.0025) {
+        const vApexMs = Math.sqrt(maxLatAccelMs2 / kappa);
+        const distAhead = k * avgSegLen;
+        const vAllowKmh =
+          3.6 * Math.sqrt(vApexMs * vApexMs + 2 * planBrakeMs2 * distAhead);
+        if (vAllowKmh < cornerSpeedCap) {
+          cornerSpeedCap = vAllowKmh;
+        }
+      }
+    }
+
+    // AI DRS deployment on straights/flat-out kinks when >= 192 km/h and not entering a heavy braking zone
+    const prelimNonDrsTop = 301 * hwSpeedRatio;
+    const aiDrsActive =
+      !ai.finished &&
+      !inLaunchPhase &&
+      ai.speed >= 192 &&
+      kappaNear < 0.0108 &&
+      cornerSpeedCap >= prelimNonDrsTop - 10;
+
+    // Detect AI slipstream draft behind any car 5m..34m ahead within 2.55m lateral cone
+    let aiInSlipstream = false;
+    if (!ai.finished && ai.speed > 135) {
+      for (let k = 0; k < nearbyLen; k++) {
+        const nb = scratchNearby[k];
+        if (
+          nb.fwdDist > 5.0 &&
+          nb.fwdDist < 34.0 &&
+          Math.abs(nb.latPos - ai.lateralOffset) < 2.55
+        ) {
+          aiInSlipstream = true;
+          break;
+        }
+      }
+    }
+
+    const slipstreamTopBonus = aiInSlipstream ? 6.0 + skillNorm * 4.5 : 0;
+    const straightSpeed = ai.finished
+      ? 210 * hwSpeedRatio
+      : (aiDrsActive ? 335 : 301) * hwSpeedRatio + slipstreamTopBonus;
+
+    let targetSpeed = Math.min(straightSpeed, cornerSpeedCap);
+
+    // Dynamic lane-clearance check: high-skill drivers thread tighter overtaking gaps without clipping (car is 5.42x1.95m)
+    const rearClearance = -(6.55 - skillNorm * 0.8); // -6.55m .. -5.75m
+    const fwdClearance = 19.2 - skillNorm * 5.8;     // 19.2m .. 13.4m
+    const latClearance = 2.44 - skillNorm * 0.33;    // 2.44m .. 2.11m
+
     const isLaneFree = (candLat: number): boolean => {
       if (Math.abs(candLat) > maxLaneOffset + 0.05) return false;
-      for (let k = 0; k < nearby.length; k++) {
-        const nb = nearby[k];
-        // Longitudinal safety envelope: from 6.2m behind center (rear overlap) to 17.5m ahead center (~12m bumper gap)
-        if (nb.fwdDist > -6.2 && nb.fwdDist < 17.5) {
-          if (Math.abs(nb.latPos - candLat) < 2.25) {
+      for (let k = 0; k < nearbyLen; k++) {
+        const nb = scratchNearby[k];
+        if (nb.fwdDist > rearClearance && nb.fwdDist < fwdClearance) {
+          if (Math.abs(nb.latPos - candLat) < latClearance) {
             return false;
           }
         }
@@ -314,111 +470,262 @@ export function stepAiCarsAndCollisions(params: {
       return true;
     };
 
-    // Detect closest car directly ahead in our current lane (within 1.0m..22m center-to-center => 0..16.6m bumper gap)
-    let closestBlocker: { fwdDist: number; latPos: number; fwdSpeed: number } | null = null;
-    for (let k = 0; k < nearby.length; k++) {
-      const nb = nearby[k];
-      if (nb.fwdDist > 1.2 && nb.fwdDist < 22.0 && Math.abs(nb.latPos - ai.lateralOffset) < 2.22) {
+    // Forward radar: high-skill drivers spot slower cars up to 32m ahead to set up slipstream + late pull-out
+    const blockerScanDist = 19.5 + skillNorm * 12.5;
+    let closestBlocker: NearbyCarSlot | null = null;
+    for (let k = 0; k < nearbyLen; k++) {
+      const nb = scratchNearby[k];
+      if (
+        nb.fwdDist > 1.2 &&
+        nb.fwdDist < blockerScanDist &&
+        Math.abs(nb.latPos - ai.lateralOffset) < 2.22
+      ) {
         if (!closestBlocker || nb.fwdDist < closestBlocker.fwdDist) {
           closestBlocker = nb;
         }
       }
     }
 
+    // Signed upcoming turn direction (+ right turn, - left turn) for inside-apex preference & low-skill wide drift
+    const signedTurn = normalizeAngleRad(
+      samples[(ai.sampleIdx + 7) % n].heading - sCurr.heading
+    );
+    const turnIntensity = Math.min(1, Math.abs(signedTurn) / 0.36);
+
     let activelyChangingLane = false;
 
     if (closestBlocker) {
       const bumperGap = closestBlocker.fwdDist - CAR_FULL_LENGTH;
-      const isClosingOrClose =
-        bumperGap < 10.5 || closestBlocker.fwdSpeed < ai.speed + 12;
+      // High-skill drivers dare to close deep into slipstream (~7.2m gap) before darting out; low-skill gets anxious early (~13.4m)
+      const pullOutBumperGap = 13.4 - skillNorm * 6.2;
+      const canAttemptPass =
+        !inLaunchPhase ||
+        (closestBlocker.fwdSpeed < 14 && ai.speed > 18 && elapsedLaunchSec > 0.8);
 
-      if (isClosingOrClose) {
-        // Only allow lane change after the 2.6s disciplined launch hold (unless avoiding a stalled <12 km/h car on grid)
-        const canAttemptPass =
-          !inLaunchPhase ||
-          (closestBlocker.fwdSpeed < 12 && ai.speed > 18 && elapsedLaunchSec > 0.85);
-
+      if (
+        canAttemptPass &&
+        bumperGap > pullOutBumperGap &&
+        bumperGap < 26.0 &&
+        skillNorm >= 0.5 &&
+        kappaNear < 0.011 &&
+        ai.speed > 148 &&
+        now >= ai.overtakeHoldUntil
+      ) {
+        // SLIPSTREAM TUCK: skilled driver tucks smoothly behind lead car on straight to build tow overspeed
+        const towLane = Math.max(
+          -maxLaneOffset,
+          Math.min(maxLaneOffset, closestBlocker.latPos)
+        );
+        ai.targetLane += (towLane - ai.targetLane) * Math.min(1, dt * (1.2 + skillNorm * 1.4));
+      } else if (
+        bumperGap <= pullOutBumperGap ||
+        closestBlocker.fwdSpeed < ai.speed + 14
+      ) {
         if (canAttemptPass) {
-          const leftCand = Math.max(-maxLaneOffset, closestBlocker.latPos - 3.15);
-          const rightCand = Math.min(maxLaneOffset, closestBlocker.latPos + 3.15);
-          const leftValid = leftCand <= closestBlocker.latPos - 2.42 && isLaneFree(leftCand);
-          const rightValid = rightCand >= closestBlocker.latPos + 2.42 && isLaneFree(rightCand);
+          // Keep committed overtaking lane if already mid-pass and clear
+          const holdingCommittedPass =
+            now < ai.overtakeHoldUntil &&
+            Math.abs(ai.targetLane - closestBlocker.latPos) >= 2.28 &&
+            isLaneFree(ai.targetLane);
 
-          if (leftValid && rightValid) {
-            // Choose whichever open side requires smaller lateral swing
-            ai.targetLane =
-              Math.abs(leftCand - ai.lateralOffset) <= Math.abs(rightCand - ai.lateralOffset)
-                ? leftCand
-                : rightCand;
-            activelyChangingLane = true;
-          } else if (leftValid) {
-            ai.targetLane = leftCand;
-            activelyChangingLane = true;
-          } else if (rightValid) {
-            ai.targetLane = rightCand;
+          if (holdingCommittedPass) {
             activelyChangingLane = true;
           } else {
-            // Both sides boxed in -> hold steady in current lane (no blind swerving into side cars!)
-            ai.targetLane = ai.lateralOffset;
+            const passStep = 3.24 - skillNorm * 0.38; // 2.86m (bold tight pass) .. 3.24m (wide cautious pass)
+            const minSideOffset = 2.42 - skillNorm * 0.22;
+            const leftCand = Math.max(-maxLaneOffset, closestBlocker.latPos - passStep);
+            const rightCand = Math.min(maxLaneOffset, closestBlocker.latPos + passStep);
+            const leftValid =
+              leftCand <= closestBlocker.latPos - minSideOffset && isLaneFree(leftCand);
+            const rightValid =
+              rightCand >= closestBlocker.latPos + minSideOffset && isLaneFree(rightCand);
+
+            if (leftValid && rightValid) {
+              // High-skill driver dives for the INSIDE line when approaching a corner; otherwise picks shorter swing
+              if (skillNorm >= 0.65 && turnIntensity > 0.22) {
+                ai.targetLane = signedTurn >= 0 ? rightCand : leftCand;
+              } else {
+                ai.targetLane =
+                  Math.abs(leftCand - ai.lateralOffset) <=
+                  Math.abs(rightCand - ai.lateralOffset)
+                    ? leftCand
+                    : rightCand;
+              }
+              ai.overtakeHoldUntil = now + 850 + skillNorm * 550;
+              activelyChangingLane = true;
+            } else if (leftValid) {
+              ai.targetLane = leftCand;
+              ai.overtakeHoldUntil = now + 850 + skillNorm * 550;
+              activelyChangingLane = true;
+            } else if (rightValid) {
+              ai.targetLane = rightCand;
+              ai.overtakeHoldUntil = now + 850 + skillNorm * 550;
+              activelyChangingLane = true;
+            } else {
+              // Boxed in on both flanks -> hold steady in lane without swerving into side traffic
+              ai.targetLane = ai.lateralOffset;
+            }
           }
         } else {
           ai.targetLane = gridColumnLane;
         }
+      }
 
-        // CRITICAL ANTI-REAR-END SPEED CONTROL (6-10m bumper gap radar):
-        // Whenever our nose still overlaps laterally with the car ahead (<2.08m), actively lift throttle & brake!
-        if (Math.abs(closestBlocker.latPos - ai.lateralOffset) < 2.08 && bumperGap < 11.0) {
-          const safeGap = 2.8 + (ai.speed / 300) * 5.6; // ~2.8m at low speed -> ~8.4m at 300 km/h
-          let followSpeedCap: number;
-          if (bumperGap <= 1.8) {
-            followSpeedCap = Math.max(0, closestBlocker.fwdSpeed - 15);
-          } else if (bumperGap < safeGap) {
-            const t = (bumperGap - 1.8) / Math.max(0.5, safeGap - 1.8);
-            followSpeedCap = Math.max(0, closestBlocker.fwdSpeed - (1 - t) * 12);
-          } else {
-            const t = (bumperGap - safeGap) / Math.max(0.5, 11.0 - safeGap);
-            followSpeedCap = closestBlocker.fwdSpeed + t * 18;
+      // ANTI-REAR-END SPEED CONTROL (only while nose still overlaps blocker laterally < 2.04m):
+      // High-skill drivers pressure closely (~1.9..5.5m gap); low-skill drivers lift off much earlier (~4.0..11.2m)
+      const safeGap =
+        (4.0 - skillNorm * 2.1) + (ai.speed / 300) * (7.2 - skillNorm * 3.7);
+      const checkGap = safeGap + 3.6;
+      if (
+        Math.abs(closestBlocker.latPos - ai.lateralOffset) < 2.04 &&
+        bumperGap < checkGap
+      ) {
+        const minCloseGap = 1.95 - skillNorm * 0.55; // 1.40m .. 1.95m
+        let followSpeedCap: number;
+        if (bumperGap <= minCloseGap) {
+          followSpeedCap = Math.max(0, closestBlocker.fwdSpeed - (16 - skillNorm * 5));
+        } else if (bumperGap < safeGap) {
+          const t = (bumperGap - minCloseGap) / Math.max(0.4, safeGap - minCloseGap);
+          followSpeedCap = Math.max(
+            0,
+            closestBlocker.fwdSpeed - (1 - t) * (13 - skillNorm * 5)
+          );
+        } else {
+          const t = (bumperGap - safeGap) / Math.max(0.5, checkGap - safeGap);
+          followSpeedCap = closestBlocker.fwdSpeed + t * (16 + skillNorm * 10);
+        }
+        targetSpeed = Math.min(targetSpeed, followSpeedCap);
+      }
+    } else if (inLaunchPhase) {
+      // First 2.35s off the grid: maintain disciplined starting grid column
+      ai.targetLane = gridColumnLane;
+    } else {
+      // Check for wheel-to-wheel side-by-side battles OR fast attackers closing in mirrors
+      let sideChallenger: NearbyCarSlot | null = null;
+      let rearAttacker: NearbyCarSlot | null = null;
+
+      for (let k = 0; k < nearbyLen; k++) {
+        const nb = scratchNearby[k];
+        const latDiff = Math.abs(nb.latPos - ai.lateralOffset);
+        if (nb.fwdDist > -5.8 && nb.fwdDist < 5.8 && latDiff < 3.65) {
+          if (
+            !sideChallenger ||
+            latDiff < Math.abs(sideChallenger.latPos - ai.lateralOffset)
+          ) {
+            sideChallenger = nb;
           }
-          targetSpeed = Math.min(targetSpeed, followSpeedCap);
+        } else if (
+          nb.fwdDist <= -6.4 &&
+          nb.fwdDist > -20.5 &&
+          latDiff < 4.5 &&
+          nb.fwdSpeed > ai.speed + 4.5
+        ) {
+          if (!rearAttacker || nb.fwdDist > rearAttacker.fwdDist) {
+            rearAttacker = nb;
+          }
         }
       }
-    } else {
-      if (inLaunchPhase) {
-        // First 2.6s: strictly maintain staggered starting grid column!
-        ai.targetLane = gridColumnLane;
-      } else {
-        // After launch: gently drift toward preferred racing line ONLY if that side is clear
-        const preferredLane = ((i % 5) - 2) * 1.45;
-        if (isLaneFree(preferredLane)) {
-          ai.targetLane += (preferredLane - ai.targetLane) * Math.min(1, dt * 0.42);
+
+      if (sideChallenger) {
+        if (skillNorm < 0.48) {
+          // LOW-SKILL EARLY YIELD: gives extra lateral room & slightly eases off throttle when challenged wheel-to-wheel
+          const awaySign = ai.lateralOffset >= sideChallenger.latPos ? 1 : -1;
+          const yieldShift = (0.52 - skillNorm) * 1.45;
+          const yieldLane = Math.max(
+            -maxLaneOffset,
+            Math.min(maxLaneOffset, ai.lateralOffset + awaySign * yieldShift)
+          );
+          ai.targetLane += (yieldLane - ai.targetLane) * Math.min(1, dt * 2.6);
+          targetSpeed *= 1 - (0.5 - skillNorm) * 0.065;
+        } else if (skillNorm >= 0.65) {
+          // HIGH-SKILL WHEEL-TO-WHEEL HOLD: stands ground firmly on racing line with zero throttle lift!
+          ai.overtakeHoldUntil = Math.max(ai.overtakeHoldUntil, now + 360);
+        }
+      } else if (
+        rearAttacker &&
+        skillNorm >= 0.65 &&
+        kappaNear < 0.014 &&
+        now >= ai.overtakeHoldUntil
+      ) {
+        // PROACTIVE 1-MOVE DEFENSE (strictly BEFORE overlap >= 6.4m ahead): covers inside/attacker line cleanly
+        const defendStrength = Math.min(1, (skillNorm - 0.6) * 2.1);
+        const insideBias =
+          turnIntensity > 0.18 ? (signedTurn >= 0 ? 1.8 : -1.8) : 0;
+        const desiredDefend = Math.max(
+          -maxLaneOffset,
+          Math.min(
+            maxLaneOffset,
+            ai.lateralOffset +
+              (rearAttacker.latPos - ai.lateralOffset) * 0.65 * defendStrength +
+              insideBias * 0.35
+          )
+        );
+        if (isLaneFree(desiredDefend)) {
+          ai.targetLane = desiredDefend;
+          ai.overtakeHoldUntil = now + 750;
+          activelyChangingLane = true;
+        }
+      } else if (now >= ai.overtakeHoldUntil) {
+        // FREE-TRACK RACING LINE:
+        // High-skill drivers clip inside apexes cleanly; low-skill drivers drift wide under corner load & wander slightly
+        const baseSlotLane = ((i % 5) - 2) * 1.15;
+        const apexCut = Math.sign(signedTurn) * turnIntensity * skillNorm * 3.3;
+        const wideUndersteer =
+          -Math.sign(signedTurn) * turnIntensity * (1 - skillNorm) * 3.1;
+        const lineWander =
+          Math.sin(now * 0.0014 + i * 1.93) * (1 - skillNorm) * 1.15;
+        const desiredLine = Math.max(
+          -maxLaneOffset,
+          Math.min(maxLaneOffset, baseSlotLane + apexCut + wideUndersteer + lineWander)
+        );
+        if (isLaneFree(desiredLine)) {
+          const lineTrackRate = 0.55 + skillNorm * 0.85;
+          ai.targetLane += (desiredLine - ai.targetLane) * Math.min(1, dt * lineTrackRate);
         }
       }
     }
 
-    // Restrained launch acceleration in the first 2.6s, normal F1 pace afterwards; responsive braking when following
+    // Power-unit acceleration & corner-exit traction (`carSpeed` + `driverSkill`)
     if (ai.speed < targetSpeed) {
       const launchScale = inLaunchPhase
-        ? 0.56 + 0.44 * (elapsedLaunchSec / 2.6)
+        ? (0.58 + 0.42 * (elapsedLaunchSec / 2.35)) * (0.9 + skillNorm * 0.16)
         : 1.0;
+      const carAccelScale = 0.72 + carNorm * 0.36; // 0.72 .. 1.08
+      const driverTractionScale = 0.91 + skillNorm * 0.15; // 0.91 .. 1.06
+      // Low-skill drivers hesitate slightly getting back on full throttle while still loaded in a tight corner
+      const cornerExitHesitation =
+        kappaNear > 0.018 ? 1 - (1 - skillNorm) * 0.18 : 1.0;
+      const slipstreamAccelBoost = aiInSlipstream ? 1.09 + skillNorm * 0.06 : 1.0;
+      const totalAccelScale =
+        carAccelScale *
+        driverTractionScale *
+        cornerExitHesitation *
+        slipstreamAccelBoost;
+
       const baseAccel =
         ai.speed < 100
-          ? 39 * ai.basePace
+          ? 44.0 * totalAccelScale
           : ai.speed < 200
-          ? 33 * ai.basePace
-          : 17 * ai.basePace;
+          ? 38.5 * totalAccelScale
+          : (aiDrsActive ? 30.5 : 19.5) * totalAccelScale;
+
       ai.speed = Math.min(targetSpeed, ai.speed + baseAccel * launchScale * dt);
     } else {
-      const brakeRate = 145 + (ai.speed - targetSpeed) * 2.4;
+      const brakeRate =
+        155 + skillNorm * 85 + (ai.speed - targetSpeed) * (2.2 + skillNorm * 0.9);
       ai.speed = Math.max(0, Math.max(targetSpeed, ai.speed - brakeRate * dt));
     }
 
-    // Smooth lateral lane transition (scaled by forward rolling speed so stopped cars nevercrab sideways)
+    // Smooth lateral lane transition (scaled by rolling speed & driver responsiveness)
     ai.targetLane = Math.max(-maxLaneOffset, Math.min(maxLaneOffset, ai.targetLane));
     const speedMs = ai.speed / 3.6;
-    const maxLatStep = Math.min(5.8, 0.35 + speedMs * 0.28) * dt;
+    const maxLatStep =
+      Math.min(6.6, 0.35 + speedMs * (0.25 + skillNorm * 0.07)) * dt;
+    const laneSteerRate = activelyChangingLane
+      ? 2.6 + skillNorm * 1.45
+      : 1.65 + skillNorm * 0.75;
     const rawLatDelta =
-      (ai.targetLane - ai.lateralOffset) *
-      Math.min(1, dt * (activelyChangingLane ? 3.1 : 1.9));
+      (ai.targetLane - ai.lateralOffset) * Math.min(1, dt * laneSteerRate);
     const clampedLatDelta = Math.max(-maxLatStep, Math.min(maxLatStep, rawLatDelta));
     ai.lateralOffset += clampedLatDelta;
 
@@ -426,7 +733,7 @@ export function stepAiCarsAndCollisions(params: {
     const prevIdx = ai.sampleIdx;
     const prevTotalProgress = ai.totalProgress;
 
-    const deltaSamples = (speedMs * dt) / Math.max(0.5, avgSegLen);
+    const deltaSamples = (speedMs * dt) / avgSegLen;
     const nextProgress = prevTotalProgress + deltaSamples / n;
     ai.totalProgress = nextProgress;
 
@@ -448,16 +755,20 @@ export function stepAiCarsAndCollisions(params: {
     ai.z = cz + nz * ai.lateralOffset;
 
     // Smooth heading interpolation + slight yaw into active lane change
-    let hDiff = s1.heading - s0.heading;
-    while (hDiff > Math.PI) hDiff -= Math.PI * 2;
-    while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+    const hDiff = normalizeAngleRad(s1.heading - s0.heading);
     const laneYaw =
-      speedMs > 2 ? Math.max(-0.14, Math.min(0.14, -(clampedLatDelta / Math.max(0.01, dt)) / Math.max(8, speedMs) * 0.45)) : 0;
+      speedMs > 2
+        ? Math.max(
+            -0.15,
+            Math.min(
+              0.15,
+              (-(clampedLatDelta / Math.max(0.01, dt)) / Math.max(8, speedMs)) * 0.45
+            )
+          )
+        : 0;
     const targetHeading = s0.heading + hDiff * frac + laneYaw;
-    let curDiff = targetHeading - ai.heading;
-    while (curDiff > Math.PI) curDiff -= Math.PI * 2;
-    while (curDiff < -Math.PI) curDiff += Math.PI * 2;
-    ai.heading += curDiff * Math.min(1, dt * 12);
+    const curDiff = normalizeAngleRad(targetHeading - ai.heading);
+    ai.heading += curDiff * Math.min(1, dt * 12.5);
 
     // Lap counting
     if (prevTotalProgress >= 0 && Math.floor(nextProgress) > Math.floor(prevTotalProgress)) {
@@ -473,56 +784,90 @@ export function stepAiCarsAndCollisions(params: {
   }
 
   // ==================== 2. 3-PASS RECTANGULAR OBB (5.42m x 1.95m) COLLISION SOLVER ====================
-  interface SolverBody {
-    isPlayer: boolean;
-    aiIdx: number;
-    x: number;
-    z: number;
-    startX: number;
-    startZ: number;
-    heading: number;
-    signedSpeed: number; // km/h (+ forward, - reverse)
-  }
+  const bodyCount = 1 + aiCars.length;
+  scratchBodies.length = bodyCount;
 
-  const bodies: SolverBody[] = [
-    {
+  let pSlot = scratchBodies[0];
+  if (!pSlot) {
+    pSlot = {
       isPlayer: true,
       aiIdx: -1,
-      x: playerPose.x,
-      z: playerPose.z,
-      startX: playerPose.x,
-      startZ: playerPose.z,
-      heading: playerPose.heading,
-      signedSpeed: playerTel.speed * playerMoveDir,
-    },
-    ...aiCars.map((ai, idx) => ({
-      isPlayer: false,
-      aiIdx: idx,
-      x: ai.x,
-      z: ai.z,
-      startX: ai.x,
-      startZ: ai.z,
-      heading: ai.heading,
-      signedSpeed: ai.speed,
-    })),
-  ];
+      x: 0,
+      z: 0,
+      startX: 0,
+      startZ: 0,
+      heading: 0,
+      signedSpeed: 0,
+    };
+    scratchBodies[0] = pSlot;
+  }
+  pSlot.isPlayer = true;
+  pSlot.aiIdx = -1;
+  pSlot.x = playerPose.x;
+  pSlot.z = playerPose.z;
+  pSlot.startX = playerPose.x;
+  pSlot.startZ = playerPose.z;
+  pSlot.heading = playerPose.heading;
+  pSlot.signedSpeed = playerTel.speed * playerMoveDir;
 
-  const handledPairs = new Set<number>();
+  for (let idx = 0; idx < aiCars.length; idx++) {
+    const ai = aiCars[idx];
+    let slot = scratchBodies[idx + 1];
+    if (!slot) {
+      slot = {
+        isPlayer: false,
+        aiIdx: idx,
+        x: 0,
+        z: 0,
+        startX: 0,
+        startZ: 0,
+        heading: 0,
+        signedSpeed: 0,
+      };
+      scratchBodies[idx + 1] = slot;
+    }
+    slot.isPlayer = false;
+    slot.aiIdx = idx;
+    slot.x = ai.x;
+    slot.z = ai.z;
+    slot.startX = ai.x;
+    slot.startZ = ai.z;
+    slot.heading = ai.heading;
+    slot.signedSpeed = ai.speed;
+  }
+
+  scratchHandledPairs.clear();
   let playerImpactIntensity = 0;
   const sparkBursts: CollisionSparkBurst[] = [];
 
   // Run 3 iterative relaxation passes so 3-4 cars squeezing together NEVER push one car through another!
   for (let pass = 0; pass < 3; pass++) {
-    for (let i = 0; i < bodies.length; i++) {
-      for (let j = i + 1; j < bodies.length; j++) {
-        const a = bodies[i];
-        const b = bodies[j];
+    for (let i = 0; i < bodyCount; i++) {
+      for (let j = i + 1; j < bodyCount; j++) {
+        const a = scratchBodies[i];
+        const b = scratchBodies[j];
         const hit = testCarObbOverlap(a.x, a.z, a.heading, b.x, b.z, b.heading);
         if (!hit) continue;
 
         const sep = hit.overlap + 0.004;
-        // Player yields 46% / AI yields 54% for responsive feel; AI-vs-AI splits 50% / 50%
-        const shareA = a.isPlayer ? 0.46 : b.isPlayer ? 0.54 : 0.5;
+
+        // Skill-weighted separation ratio (strictly shareA + shareB === 1.0 so OBB anti-clipping never degrades):
+        // High-skill AI holds firmer wheel-to-wheel (~45% yield vs player); low-skill AI yields easily (~65%)
+        let shareA = 0.5;
+        if (a.isPlayer) {
+          const bSkillNorm = clampRating0To10(aiCars[b.aiIdx].driverSkill, 7) * 0.1;
+          const aiYield = 0.65 - bSkillNorm * 0.2; // 0.65 (timid) .. 0.45 (hard defender)
+          shareA = 1 - aiYield;
+        } else if (b.isPlayer) {
+          const aSkillNorm = clampRating0To10(aiCars[a.aiIdx].driverSkill, 7) * 0.1;
+          shareA = 0.65 - aSkillNorm * 0.2;
+        } else {
+          const skillDiff =
+            (clampRating0To10(aiCars[a.aiIdx].driverSkill, 7) -
+              clampRating0To10(aiCars[b.aiIdx].driverSkill, 7)) *
+            0.1;
+          shareA = Math.max(0.38, Math.min(0.62, 0.5 - skillDiff * 0.12));
+        }
         const shareB = 1 - shareA;
 
         a.x += hit.nx * sep * shareA;
@@ -531,7 +876,8 @@ export function stepAiCarsAndCollisions(params: {
         b.z -= hit.nz * sep * shareB;
 
         // Keep every car inside outer barrier during multi-car squeezes so inner cars yield inward on next pass
-        for (const body of [a, b]) {
+        for (let m = 0; m < 2; m++) {
+          const body = m === 0 ? a : b;
           const sampleIdx = body.isPlayer
             ? params.playerSampleIdx
             : aiCars[body.aiIdx].sampleIdx;
@@ -546,8 +892,8 @@ export function stepAiCarsAndCollisions(params: {
 
         // Apply velocity response & feedback once per colliding pair per frame
         const pairKey = i * 32 + j;
-        if (!handledPairs.has(pairKey)) {
-          handledPairs.add(pairKey);
+        if (!scratchHandledPairs.has(pairKey)) {
+          scratchHandledPairs.add(pairKey);
 
           const afx = Math.sin(a.heading);
           const afz = Math.cos(a.heading);
@@ -571,33 +917,42 @@ export function stepAiCarsAndCollisions(params: {
           const maxPairSpeed = Math.max(Math.abs(a.signedSpeed), Math.abs(b.signedSpeed));
 
           if (longAlign < 0.55) {
-            // SIDE-BY-SIDE RUB: gentle lateral separation, virtually zero speed loss!
-            a.signedSpeed *= 0.996;
-            b.signedSpeed *= 0.996;
-
-            // Nudge AI target lanes slightly apart so they run clean side-by-side
+            // SIDE-BY-SIDE WHEEL-TO-WHEEL RUB:
+            // High-skill AI keeps foot planted & yields minimal lane (~0.10m); low-skill AI backs off & yields wide (~0.52m)
             if (!a.isPlayer && !b.isPlayer) {
               const aiA = aiCars[a.aiIdx];
               const aiB = aiCars[b.aiIdx];
-              const nudge = 0.26;
+              const sA = clampRating0To10(aiA.driverSkill, 7) * 0.1;
+              const sB = clampRating0To10(aiB.driverSkill, 7) * 0.1;
+              a.signedSpeed *= 0.991 + sA * 0.0075;
+              b.signedSpeed *= 0.991 + sB * 0.0075;
+              const nudgeA = 0.42 - sA * 0.28;
+              const nudgeB = 0.42 - sB * 0.28;
               if (aiA.lateralOffset >= aiB.lateralOffset) {
-                aiA.targetLane = Math.min(maxLaneOffset, aiA.targetLane + nudge);
-                aiB.targetLane = Math.max(-maxLaneOffset, aiB.targetLane - nudge);
+                aiA.targetLane = Math.min(maxLaneOffset, aiA.targetLane + nudgeA);
+                aiB.targetLane = Math.max(-maxLaneOffset, aiB.targetLane - nudgeB);
               } else {
-                aiA.targetLane = Math.max(-maxLaneOffset, aiA.targetLane - nudge);
-                aiB.targetLane = Math.min(maxLaneOffset, aiB.targetLane + nudge);
+                aiA.targetLane = Math.max(-maxLaneOffset, aiA.targetLane - nudgeA);
+                aiB.targetLane = Math.min(maxLaneOffset, aiB.targetLane + nudgeB);
               }
             } else {
+              const playerBody = a.isPlayer ? a : b;
               const aiBody = a.isPlayer ? b : a;
               const aiCar = aiCars[aiBody.aiIdx];
+              const aiSkillNorm = clampRating0To10(aiCar.driverSkill, 7) * 0.1;
+
+              playerBody.signedSpeed *= 0.996;
+              aiBody.signedSpeed *= 0.989 + aiSkillNorm * 0.0095;
+
               const s = samples[aiCar.sampleIdx];
               const pushSign =
-                ((aiBody.x - playerPose.x) * s.nx + (aiBody.z - playerPose.z) * s.nz) >= 0
+                (aiBody.x - playerPose.x) * s.nx + (aiBody.z - playerPose.z) * s.nz >= 0
                   ? 1
                   : -1;
+              const laneYield = 0.52 - aiSkillNorm * 0.42; // 0.52m (low skill backs off) .. 0.10m (high skill rubs wheels)
               aiCar.targetLane = Math.max(
                 -maxLaneOffset,
-                Math.min(maxLaneOffset, aiCar.targetLane + pushSign * 0.35)
+                Math.min(maxLaneOffset, aiCar.targetLane + pushSign * laneYield)
               );
             }
           } else {
@@ -609,7 +964,7 @@ export function stepAiCarsAndCollisions(params: {
             if (trail.signedSpeed > lead.signedSpeed) {
               const deltaV = trail.signedSpeed - lead.signedSpeed;
               if (lead.signedSpeed >= 0) {
-                lead.signedSpeed = Math.min(335, lead.signedSpeed + Math.min(4.2, deltaV * 0.16));
+                lead.signedSpeed = Math.min(355, lead.signedSpeed + Math.min(4.2, deltaV * 0.16));
               }
               trail.signedSpeed = Math.min(
                 trail.signedSpeed,
@@ -653,7 +1008,7 @@ export function stepAiCarsAndCollisions(params: {
   }
 
   // Write back resolved Player position & speed
-  const pBody = bodies[0];
+  const pBody = scratchBodies[0];
   playerPose.x = pBody.x;
   playerPose.z = pBody.z;
   playerTel.speed = Math.max(0, Math.abs(pBody.signedSpeed));
@@ -662,7 +1017,7 @@ export function stepAiCarsAndCollisions(params: {
   // so AI cars NEVER snap back into a colliding car on the next frame!
   for (let i = 0; i < aiCars.length; i++) {
     const ai = aiCars[i];
-    const b = bodies[i + 1];
+    const b = scratchBodies[i + 1];
     ai.speed = Math.max(0, b.signedSpeed);
 
     const movedX = b.x - b.startX;

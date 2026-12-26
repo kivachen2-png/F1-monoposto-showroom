@@ -1,7 +1,10 @@
 import {
+  clampRating0To10,
   cloneDefaultTeams,
   deriveDriverShortCode,
   deriveTeamPaletteFromAccent,
+  getBuiltinDriverDefaultSkill,
+  getBuiltinTeamDefaultSpeed,
   MAX_TEAMS,
   TeamConfig,
   toPureEnglishDriverName,
@@ -109,6 +112,10 @@ function normalizeTeamList(rawTeams: TeamConfig[]): TeamConfig[] {
       code: (t.code || t.name.slice(0, 3) || 'F1').toUpperCase().slice(0, 3),
       countryCode: (t.countryCode || 'GBR').toUpperCase(),
       logoDataUrl: t.logoDataUrl ?? null,
+      carSpeed: clampRating0To10(
+        (t as Partial<TeamConfig>).carSpeed,
+        getBuiltinTeamDefaultSpeed(t.id)
+      ),
       drivers: Array.isArray(t.drivers)
         ? t.drivers.map((d) => {
             const safeName = toPureEnglishDriverName(d.name);
@@ -118,6 +125,10 @@ function normalizeTeamList(rawTeams: TeamConfig[]): TeamConfig[] {
               shortCode: deriveDriverShortCode(safeName, d.shortCode),
               number: String(d.number ?? '1'),
               countryCode: (d.countryCode || t.countryCode || 'GBR').toUpperCase(),
+              driverSkill: clampRating0To10(
+                (d as { driverSkill?: unknown }).driverSkill,
+                getBuiltinDriverDefaultSkill(d.id)
+              ),
             };
           })
         : [],
@@ -292,11 +303,16 @@ export async function loadGarageFromIndexedDB(): Promise<LoadedGarageSnapshot> {
   }
 }
 
-export async function persistGarageToIndexedDB(payload: {
+type GaragePersistPayload = {
   teams?: TeamConfig[];
   liveriesByTeam?: Record<string, LiveryItem[]>;
   activeSelections?: Record<string, TeamLiveryState>;
-}): Promise<void> {
+};
+
+let persistInFlight = false;
+let pendingPersistPayload: GaragePersistPayload | null = null;
+
+async function flushPersistPayload(payload: GaragePersistPayload): Promise<void> {
   try {
     const db = await openGarageDb();
     const entries: [string, unknown][] = [[KEY_INITIALIZED, true]];
@@ -313,6 +329,30 @@ export async function persistGarageToIndexedDB(payload: {
     db.close();
   } catch {
     // Gracefully keep in-memory state if private browsing blocks IndexedDB writes
+  }
+}
+
+export async function persistGarageToIndexedDB(
+  payload: GaragePersistPayload
+): Promise<void> {
+  if (persistInFlight) {
+    pendingPersistPayload = {
+      ...pendingPersistPayload,
+      ...payload,
+    };
+    return;
+  }
+
+  persistInFlight = true;
+  try {
+    await flushPersistPayload(payload);
+    while (pendingPersistPayload) {
+      const next = pendingPersistPayload;
+      pendingPersistPayload = null;
+      await flushPersistPayload(next);
+    }
+  } finally {
+    persistInFlight = false;
   }
 }
 

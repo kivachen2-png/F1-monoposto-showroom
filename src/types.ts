@@ -104,6 +104,11 @@ export interface AiCarState {
   totalProgress: number;
   lateralOffset: number;
   targetLane: number;
+  carSpeed: number; // 0..10 team hardware speed & aero grip rating
+  driverSkill: number; // 0..10 active driver braking, cornering & wheel-to-wheel aggression
+  driverShortCode: string;
+  overtakeHoldUntil: number;
+  paceJitter: number;
   basePace: number;
   cornerSkill: number;
   launchDelayMs: number;
@@ -165,6 +170,7 @@ export interface DriverProfile {
   shortCode: string; // 3-letter FIA driver code (e.g. ZHO, SAI, TSU)
   number: string;
   countryCode: string;
+  driverSkill: number; // 0..10 (0.5 step) speed, late braking & overtaking aggression
 }
 
 export interface LiveryItem {

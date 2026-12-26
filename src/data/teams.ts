@@ -1,12 +1,17 @@
 export {
   COUNTRY_OPTIONS,
+  DEFAULT_CAR_SPEED,
+  DEFAULT_DRIVER_SKILL,
   DEFAULT_TEAMS,
   MAX_TEAMS,
+  clampRating0To10,
   cloneDefaultTeams,
   deriveDriverShortCode,
   deriveTeamPaletteFromAccent,
   formatCountryShort,
   formatDriverTag,
+  getBuiltinDriverDefaultSkill,
+  getBuiltinTeamDefaultSpeed,
   getCountryFlag,
 } from './defaultTeams';
 export type {

@@ -9,8 +9,10 @@ import {
 } from './components/TeamManagerModal';
 import { F1EngineAudio } from './audio/engineAudio';
 import {
+  clampRating0To10,
   cloneDefaultTeams,
   DEFAULT_TEAMS,
+  getBuiltinTeamDefaultSpeed,
   MAX_TEAMS,
   TeamConfig,
   wrapTeamIndex,
@@ -34,6 +36,12 @@ import {
   createRandomizedRaceGrid,
   stepAiCarsAndCollisions,
 } from './track/raceEngine';
+import {
+  createInitialGamepadState,
+  findActiveGamepad,
+  GamepadRuntimeState,
+  queueGamepadRumble,
+} from './track/gamepadInput';
 import {
   AiCarState,
   AppMode,
@@ -267,6 +275,43 @@ export function App() {
     impactShake: 0,
   });
   const trackKeysRef = useRef({ left: false, right: false, brake: false });
+  const [gamepadConnected, setGamepadConnected] = useState<boolean>(() =>
+    Boolean(findActiveGamepad())
+  );
+  const gamepadInputRef = useRef<GamepadRuntimeState>(
+    createInitialGamepadState()
+  );
+  const gamepadThrottleBarRef = useRef<HTMLDivElement | null>(null);
+  const gamepadBrakeBarRef = useRef<HTMLDivElement | null>(null);
+  const lastKerbRumbleTimeRef = useRef<number>(0);
+
+  const handleGamepadConnectionChange = useCallback((connected: boolean) => {
+    setGamepadConnected((prev) => (prev === connected ? prev : connected));
+  }, []);
+
+  useEffect(() => {
+    const syncGamepadPresence = () => {
+      const gp = findActiveGamepad();
+      const isConn = Boolean(gp);
+      gamepadInputRef.current.connected = isConn;
+      gamepadInputRef.current.index = gp ? gp.index : -1;
+      gamepadInputRef.current.id = gp ? gp.id : '';
+      if (!isConn) {
+        gamepadInputRef.current.throttle = 0;
+        gamepadInputRef.current.brake = 0;
+        gamepadInputRef.current.steer = 0;
+        gamepadInputRef.current.pendingRumble = null;
+      }
+      setGamepadConnected((prev) => (prev === isConn ? prev : isConn));
+    };
+    syncGamepadPresence();
+    window.addEventListener('gamepadconnected', syncGamepadPresence);
+    window.addEventListener('gamepaddisconnected', syncGamepadPresence);
+    return () => {
+      window.removeEventListener('gamepadconnected', syncGamepadPresence);
+      window.removeEventListener('gamepaddisconnected', syncGamepadPresence);
+    };
+  }, []);
   const trackSimRef = useRef({
     sampleIdx: 0,
     steerInput: 0,
@@ -709,10 +754,20 @@ export function App() {
       prev.map((t, idx) => {
         const latestDrivers = defaultDriverMap.get(t.id);
         if (!latestDrivers) return { ...t, index: idx };
+        const existingSkillById = new Map(
+          t.drivers.map((d) => [d.id, d.driverSkill])
+        );
         return {
           ...t,
           index: idx,
-          drivers: latestDrivers,
+          carSpeed: clampRating0To10(t.carSpeed, getBuiltinTeamDefaultSpeed(t.id)),
+          drivers: latestDrivers.map((d) => ({
+            ...d,
+            driverSkill: clampRating0To10(
+              existingSkillById.get(d.id),
+              d.driverSkill
+            ),
+          })),
         };
       })
     );
@@ -1080,10 +1135,12 @@ export function App() {
         return;
       }
       // On track: manual DRS available >= 200 km/h in forward D gear while on-track
+      const isBrakingOnTrack =
+        trackKeysRef.current.brake || gamepadInputRef.current.brake > 0.12;
       const blockedOnTrack =
         trackSimRef.current.gearMode === 'R' ||
         trackSimRef.current.isOffTrack ||
-        trackKeysRef.current.brake;
+        isBrakingOnTrack;
       if (!blockedOnTrack && tel.speed >= 200) {
         drsEnabledRef.current = true;
         tel.drsEnabled = true;
@@ -1262,9 +1319,31 @@ export function App() {
 
       const tel = telemetryRef.current;
       const staging = tel.isLaunchStaging;
-      const racing = isHoldingRef.current || autoSprintActiveRef.current;
+      const studioRacing = isHoldingRef.current || autoSprintActiveRef.current;
       const inTrackRun = trackRunActiveRef.current;
       const simTrack = trackSimRef.current;
+      const gp = gamepadInputRef.current;
+
+      // Combine keyboard (Space / S / ArrowDown) with continuous Gamepad R2 / L2 triggers (max of both, 0..1)
+      const kbThrottle = isHoldingRef.current ? 1 : 0;
+      const kbBrake = trackKeysRef.current.brake ? 1 : 0;
+      const rawThrottleAmount = inTrackRun
+        ? Math.max(kbThrottle, gp.throttle)
+        : studioRacing
+        ? 1
+        : 0;
+      const brakeAmount = inTrackRun ? Math.max(kbBrake, gp.brake) : 0;
+      // Trail-braking overlap: progressive L2 braking smoothly attenuates drive torque so heavy braking wins cleanly
+      const throttleAmount =
+        inTrackRun && brakeAmount > 0
+          ? rawThrottleAmount * Math.max(0, 1 - brakeAmount * 1.35)
+          : rawThrottleAmount;
+      const brakeDecel = inTrackRun ? 235 * Math.pow(brakeAmount, 1.12) : 0;
+      const racing = inTrackRun ? throttleAmount > 0.015 : studioRacing;
+      const backfireRacingActive = inTrackRun
+        ? throttleAmount > 0.35
+        : studioRacing;
+
       const targetDir: 1 | -1 = inTrackRun && simTrack.gearMode === 'R' ? -1 : 1;
 
       if (inTrackRun && simTrack.moveDir !== targetDir && tel.speed <= 0.6) {
@@ -1303,34 +1382,71 @@ export function App() {
       } else if (racing) {
         const offTrackPenalty = inTrackRun && simTrack.isOffTrack;
         if (inTrackRun && simTrack.gearMode === 'R') {
-          // Reverse gear (R): Spacebar accelerates backward up to 100 km/h (capped to 45 km/h if off-track)
-          const maxRevSpeed = offTrackPenalty ? 45 : 100;
-          tel.throttle = offTrackPenalty ? 0.35 : Math.min(1, tel.throttle + dt * 4.8);
-          if (tel.speed > maxRevSpeed) {
-            tel.speed = Math.max(maxRevSpeed, tel.speed - (95 + tel.speed * 0.8) * dt);
+          // Reverse gear (R): linear throttle scales reverse acceleration & target speed up to 100 km/h (45 km/h off-track)
+          const fullRevMax = offTrackPenalty ? 45 : 100;
+          const isFullRev = throttleAmount >= 0.985 && brakeAmount < 0.02;
+          const targetRevSpeed = isFullRev
+            ? fullRevMax
+            : fullRevMax * Math.pow(throttleAmount, 0.85);
+          const desiredRevThrottle = offTrackPenalty
+            ? Math.min(0.35, throttleAmount)
+            : throttleAmount;
+          tel.throttle += (desiredRevThrottle - tel.throttle) * Math.min(1, dt * 8.0);
+
+          if (tel.speed > fullRevMax) {
+            tel.speed = Math.max(fullRevMax, tel.speed - (95 + tel.speed * 0.8) * dt);
+          } else if (tel.speed > targetRevSpeed) {
+            const bleed = (28 + (tel.speed - targetRevSpeed) * 1.15) * Math.max(0.15, 1 - throttleAmount);
+            tel.speed = Math.max(targetRevSpeed, tel.speed - bleed * dt);
           } else {
             const revRatio = tel.speed / 100;
-            const revAccel = (54 * (1 - revRatio * 0.65) + 12) * tel.throttle;
-            tel.speed = Math.min(maxRevSpeed, tel.speed + revAccel * dt);
+            const approach = isFullRev
+              ? 1
+              : 0.22 +
+                0.78 *
+                  Math.min(
+                    1,
+                    (targetRevSpeed - tel.speed) / Math.max(6, targetRevSpeed * 0.18)
+                  );
+            const revAccel =
+              (54 * (1 - revRatio * 0.65) + 12) * tel.throttle * approach;
+            tel.speed = Math.min(targetRevSpeed, tel.speed + revAccel * dt);
+          }
+          if (brakeDecel > 0) {
+            tel.speed = Math.max(0, tel.speed - brakeDecel * dt);
           }
           tel.gear = -1;
-          tel.rpm = 4800 + (tel.speed / 100) * 6800;
+          tel.rpm = 4600 + (tel.speed / 100) * 7000 * (0.65 + 0.35 * throttleAmount);
           tel.isRacing = true;
           tel.isReversing = tel.speed > 0.2;
-          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+          if (brakeAmount > 0.05 && tel.speed > 20) {
+            tel.brakingHeat += (brakeAmount - tel.brakingHeat) * Math.min(1, dt * 4.5);
+          } else {
+            tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+          }
           tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
         } else if (offTrackPenalty) {
-          // Off-track gravel/run-off penalty (75 km/h cap):
-          // Above 75 km/h -> decays rapidly down to 75 km/h even under full throttle;
-          // Below 75 km/h (including 0 km/h standstill) -> accelerates gently up to 75 km/h to rejoin track cleanly.
-          const offTrackCap = 75;
-          tel.throttle = Math.min(0.65, tel.throttle + dt * 3.5);
-          if (tel.speed > offTrackCap) {
+          // Off-track gravel/run-off penalty (75 km/h cap, scaled smoothly by partial R2 throttle)
+          const fullOffCap = 75;
+          const isFullOff = throttleAmount >= 0.985 && brakeAmount < 0.02;
+          const targetOffCap = isFullOff
+            ? fullOffCap
+            : fullOffCap * Math.pow(throttleAmount, 0.85);
+          const desiredOffThrottle = Math.min(0.65, 0.65 * throttleAmount);
+          tel.throttle += (desiredOffThrottle - tel.throttle) * Math.min(1, dt * 7.5);
+
+          if (tel.speed > fullOffCap) {
             const offTrackDrag = 95 + tel.speed * 0.85;
-            tel.speed = Math.max(offTrackCap, tel.speed - offTrackDrag * dt);
+            tel.speed = Math.max(fullOffCap, tel.speed - offTrackDrag * dt);
+          } else if (tel.speed > targetOffCap) {
+            const offBleed = (55 + tel.speed * 0.45) * Math.max(0.2, 1 - throttleAmount * 0.6);
+            tel.speed = Math.max(targetOffCap, tel.speed - offBleed * dt);
           } else {
             const limpAccel = (32 * (1 - tel.speed / 95) + 8) * tel.throttle;
-            tel.speed = Math.min(offTrackCap, tel.speed + limpAccel * dt);
+            tel.speed = Math.min(targetOffCap, tel.speed + limpAccel * dt);
+          }
+          if (brakeDecel > 0) {
+            tel.speed = Math.max(0, tel.speed - brakeDecel * dt);
           }
           const { gear, rpm } = computeGearAndRpm(tel.speed, true);
           tel.gear = gear;
@@ -1340,37 +1456,70 @@ export function App() {
           tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.6);
           tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
         } else {
-          tel.throttle = Math.min(1, tel.throttle + dt * 5.0);
+          const isFullThrottle =
+            !inTrackRun || (throttleAmount >= 0.985 && brakeAmount < 0.02);
+          if (isFullThrottle) {
+            tel.throttle = Math.min(1, tel.throttle + dt * 5.0);
+          } else {
+            tel.throttle += (throttleAmount - tel.throttle) * Math.min(1, dt * 9.0);
+          }
           const studioAutoDrs =
             !inTrackRun && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
           const drsActive =
             (drsEnabledRef.current || studioAutoDrs) && tel.speed >= 200;
           const slipstreamBonus =
             inTrackRun && trackSessionModeRef.current === 'race' && simTrack.inSlipstream;
-          const maxSpeed = (drsActive ? 335 : 300) + (slipstreamBonus ? 8 : 0);
+          const fullMaxSpeed = (drsActive ? 335 : 300) + (slipstreamBonus ? 8 : 0);
+          const targetCruiseSpeed = isFullThrottle
+            ? fullMaxSpeed
+            : fullMaxSpeed * Math.pow(throttleAmount, 0.86);
 
-          // Authentic F1 acceleration curve: 0-100 ~2.5s, 0-200 ~5.0s,
-          // >200 tapers gently to ~300 km/h (DRS closed) or rockets to 335 km/h (DRS open) + slipstream draft boost
-          if (!drsActive && !slipstreamBonus && tel.speed > 300) {
+          // Authentic F1 acceleration curve: full throttle reaches 300/335 km/h identically;
+          // partial R2 trigger smoothly modulates both acceleration rate and target cruising speed
+          if (!drsActive && !slipstreamBonus && tel.speed > 300 && isFullThrottle) {
             // Aero drag smoothly bleeds speed back toward 300 km/h after closing DRS
             tel.speed = Math.max(300, tel.speed - (tel.speed - 300) * dt * 1.45 - 4 * dt);
+          } else if (tel.speed > targetCruiseSpeed) {
+            // Eased off R2 partially (e.g. 100% -> 45%): smooth aero/engine coasting toward targetCruiseSpeed
+            const speedNorm = tel.speed / 336;
+            const fullCoastDecel = 14 + 38 * speedNorm + 115 * speedNorm * speedNorm;
+            const liftFactor = Math.max(0.14, 1 - throttleAmount);
+            tel.speed = Math.max(
+              targetCruiseSpeed,
+              tel.speed - fullCoastDecel * liftFactor * dt
+            );
           } else {
-            let accel: number;
+            let baseAccel: number;
             if (tel.speed < 100) {
-              accel = (44 - (tel.speed / 100) * 5) * tel.throttle;
+              baseAccel = 44 - (tel.speed / 100) * 5;
             } else if (tel.speed < 200) {
-              accel = (39 - ((tel.speed - 100) / 100) * 4.5) * tel.throttle;
+              baseAccel = 39 - ((tel.speed - 100) / 100) * 4.5;
             } else if (drsActive) {
               const highRatio = Math.min(1, (tel.speed - 200) / 135);
-              accel = (33 * Math.pow(1 - highRatio, 1.15) + 3.8) * tel.throttle;
+              baseAccel = 33 * Math.pow(1 - highRatio, 1.15) + 3.8;
             } else {
               const highRatio = Math.min(1, (tel.speed - 200) / 100);
-              accel = (17.5 * Math.pow(1 - highRatio, 1.35)) * tel.throttle;
+              baseAccel = 17.5 * Math.pow(1 - highRatio, 1.35);
             }
+            const effectiveScale = isFullThrottle ? tel.throttle : throttleAmount;
+            const cruiseApproach = isFullThrottle
+              ? 1
+              : 0.2 +
+                0.8 *
+                  Math.min(
+                    1,
+                    (targetCruiseSpeed - tel.speed) /
+                      Math.max(12, targetCruiseSpeed * 0.16)
+                  );
+            let accel = baseAccel * effectiveScale * cruiseApproach;
             if (slipstreamBonus) {
               accel *= 1.13;
             }
-            tel.speed = Math.min(maxSpeed, tel.speed + accel * dt);
+            tel.speed = Math.min(targetCruiseSpeed, tel.speed + accel * dt);
+          }
+
+          if (brakeDecel > 0) {
+            tel.speed = Math.max(0, tel.speed - brakeDecel * dt);
           }
 
           // Record 0-200 km/h sprint time during Lights Out Launch Challenge
@@ -1387,26 +1536,30 @@ export function App() {
           const { gear, rpm } = computeGearAndRpm(tel.speed, true);
           tel.gear = gear;
           const jitter = tel.speed > 328 ? Math.sin(now * 0.05) * 180 : 0;
-          tel.rpm = rpm + jitter;
+          const partialRpmTrim = isFullThrottle ? 0 : (1 - throttleAmount) * 650;
+          tel.rpm = Math.max(4300, rpm - partialRpmTrim + jitter);
           tel.isRacing = true;
           tel.isReversing = false;
-          // Cool brake discs while accelerating
-          tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+
+          // Cool brake discs while accelerating, or warm proportionally during light L2 trail-braking
+          if (brakeAmount > 0.05 && tel.speed > 25) {
+            tel.brakingHeat += (brakeAmount - tel.brakingHeat) * Math.min(1, dt * 4.5);
+          } else {
+            tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.85);
+          }
           tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
         }
       } else {
         tel.throttle = Math.max(0, tel.throttle - dt * 5.2);
         // Realistic F1 aerodynamic drag (v^2) + engine braking coasting (~5.2s from 336 -> 0 km/h)
-        // Plus pure braking (ArrowDown / S stops cleanly at 0, never auto-reverses) and off-track gravel drag
+        // Plus linear L2 / S / ArrowDown braking (light tap trims speed & settles nose; full stomp stops at ~235 km/h/s)
         const speedNorm = tel.speed / 336;
-        const heavyBrake =
-          inTrackRun && trackKeysRef.current.brake ? 230 : 0;
         const offTrackCoastDrag =
           inTrackRun && simTrack.isOffTrack
             ? 85 + tel.speed * 0.6
             : 0;
         const decel =
-          14 + 38 * speedNorm + 115 * speedNorm * speedNorm + heavyBrake + offTrackCoastDrag;
+          14 + 38 * speedNorm + 115 * speedNorm * speedNorm + brakeDecel + offTrackCoastDrag;
         tel.speed = Math.max(0, tel.speed - decel * dt);
 
         const inReverseMode = inTrackRun && simTrack.gearMode === 'R';
@@ -1425,12 +1578,13 @@ export function App() {
           tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 5.8);
         }
 
-        // Subtle orange-red brake disc thermal glow during high-speed decel or heavy braking
-        if (tel.speed > 80 || (heavyBrake > 0 && tel.speed > 25)) {
+        // Orange-red brake disc thermal glow proportional to linear brakeAmount & high-speed decel
+        if (tel.speed > 80 || (brakeAmount > 0.05 && tel.speed > 25)) {
+          const passiveHeat = Math.min(0.85, Math.max(0, (tel.speed - 70) / 240));
           const targetHeat =
-            heavyBrake > 0
-              ? 1.0
-              : Math.min(0.85, (tel.speed - 70) / 240);
+            brakeAmount > 0.05
+              ? Math.min(1.0, Math.max(brakeAmount, passiveHeat))
+              : passiveHeat;
           tel.brakingHeat += (targetHeat - tel.brakingHeat) * Math.min(1, dt * 4.5);
         } else {
           tel.brakingHeat = Math.max(0, tel.brakingHeat - dt * 0.45);
@@ -1444,7 +1598,7 @@ export function App() {
 
       // Unified DRS System:
       // - In Showroom FULL THROTTLE (!inTrackRun): auto-deploys >= 200 km/h & closes on lift-off, while D / TRACK LAB still freely toggles DRS at any speed (including 0 km/h)
-      // - In Track Run / Race Mode (inTrackRun): standby >= 200 km/h; opens on D and stays open until braking, < 175 km/h, reverse, or off-track
+      // - In Track Run / Race Mode (inTrackRun): standby >= 200 km/h; opens on D / R1 / A and stays open until braking (>12%), < 175 km/h, reverse, or off-track
       if (staging) {
         drsEnabledRef.current = false;
         drsStudioAutoSuppressedRef.current = false;
@@ -1452,27 +1606,28 @@ export function App() {
         tel.drsEnabled = false;
       } else if (inTrackRun) {
         drsStudioAutoSuppressedRef.current = false;
+        const isBrakingForDrs = brakeAmount > 0.12;
         const trackEligibleToOpen =
           tel.speed >= 200 &&
           simTrack.gearMode === 'D' &&
           !simTrack.isOffTrack &&
-          !trackKeysRef.current.brake;
+          !isBrakingForDrs;
         const trackEligibleToStayOpen =
           tel.speed >= 175 &&
           simTrack.gearMode === 'D' &&
           !simTrack.isOffTrack &&
-          !trackKeysRef.current.brake;
+          !isBrakingForDrs;
         if (drsEnabledRef.current && !trackEligibleToStayOpen) {
           drsEnabledRef.current = false;
         }
         tel.drsAvailable = trackEligibleToOpen;
         tel.drsEnabled = drsEnabledRef.current;
       } else {
-        if (!racing || tel.speed < 175) {
+        if (!studioRacing || tel.speed < 175) {
           drsStudioAutoSuppressedRef.current = false;
         }
         const studioAutoOpen =
-          racing && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
+          studioRacing && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
         const studioDrsOpen = drsEnabledRef.current || studioAutoOpen;
         tel.drsAvailable = studioDrsOpen || tel.speed >= 200;
         tel.drsEnabled = studioDrsOpen;
@@ -1491,9 +1646,21 @@ export function App() {
         const samples = activeCircuit.samples;
         const n = samples.length;
 
-        const targetSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
-        // Snappy steering response (eliminates understeer)
-        sim.steerInput += (targetSteer - sim.steerInput) * Math.min(1, dt * 18);
+        const kbSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
+        const usingAnalogSteer = kbSteer === 0 && Math.abs(gp.steer) > 0;
+        const targetSteer = kbSteer !== 0 ? kbSteer : gp.steer;
+        const speedRatio = Math.min(1, tel.speed / 336);
+
+        // Forza Horizon-inspired speed-dependent steering damping:
+        // Low-speed hairpins stay snappy (18), 300+ km/h straights smoothly damp micro thumb jitter (~9.2),
+        // while self-centering back toward 0 stays crisp (16.5) to prevent high-speed weaving ("不画龙").
+        const isReturningToCenter = Math.abs(targetSteer) < Math.abs(sim.steerInput);
+        const steerFilterRate = usingAnalogSteer
+          ? isReturningToCenter
+            ? 16.5
+            : 17.8 - 8.6 * Math.pow(speedRatio, 1.15)
+          : 18;
+        sim.steerInput += (targetSteer - sim.steerInput) * Math.min(1, dt * steerFilterRate);
         pose.steerAngleDeg = sim.steerInput * 25;
 
         // Pure Pursuit lookahead point (8 samples ahead on centerline) — directional assist only, never overrides player speed
@@ -1501,16 +1668,18 @@ export function App() {
 
         const speedMs = tel.speed / 3.6;
         if (speedMs > 0.25) {
-          // Player has 100% control over speed; steering rate naturally tapers at very high speed for authentic slight understeer
-          // Multiplying by sim.moveDir (+1 forward, -1 reverse) gives authentic reverse steering geometry
-          const speedRatio = Math.min(1, tel.speed / 336);
+          // Subtle trail-braking front-axle bite: light L2 braking settles the nose into corner entry
+          const trailBrakeGrip = 1 + brakeAmount * (1 - brakeAmount * 0.55) * 0.12;
+          const highSpeedSteerCurve = usingAnalogSteer
+            ? 3.45 - 2.28 * Math.pow(speedRatio, 1.18)
+            : 3.45 - 2.15 * Math.pow(speedRatio, 1.25);
           const turnRate =
-            (3.45 - 2.15 * Math.pow(speedRatio, 1.25)) * Math.min(1, speedMs / 4.2);
+            highSpeedSteerCurve * trailBrakeGrip * Math.min(1, speedMs / 4.2);
           pose.heading += sim.steerInput * turnRate * sim.moveDir * dt;
 
           // Subtle Pure Pursuit micro-stabilization (~25% weight, capped angle, forward only):
           // Gently steadies slight straight-line drift when not steering, but NEVER turns corners for the player.
-          if (targetSteer === 0 && sim.moveDir === 1) {
+          if (Math.abs(targetSteer) < 0.015 && sim.moveDir === 1) {
             const dx = targetPt.x - pose.x;
             const dz = targetPt.z - pose.z;
             if (dx * dx + dz * dz > 1.0) {
@@ -1566,11 +1735,22 @@ export function App() {
             pose.heading += angleDiff * Math.min(1, dt * 10.0);
           }
 
-          // Gentle wall-rub speed scrub + trigger subtle barrier opacity pulse
+          // Gentle wall-rub speed scrub + trigger subtle barrier opacity pulse + light rumble
           tel.speed = Math.max(0, tel.speed * (1 - dt * 0.65));
           pose.wallRubFlash = 1.0;
+          if (tel.speed > 20 && now - lastKerbRumbleTimeRef.current > 130) {
+            lastKerbRumbleTimeRef.current = now;
+            const mag = Math.min(1, tel.speed / 180);
+            queueGamepadRumble(gp, 75, 0.22 * mag, 0.38 * mag);
+          }
         } else {
           pose.wallRubFlash = Math.max(0, pose.wallRubFlash - dt * 4.5);
+          // Subtle kerb / off-track rumble tick (Safari-safe via playSafeGamepadRumble)
+          if (sim.isOffTrack && tel.speed > 28 && now - lastKerbRumbleTimeRef.current > 140) {
+            lastKerbRumbleTimeRef.current = now;
+            const kMag = Math.min(1, tel.speed / 140);
+            queueGamepadRumble(gp, 55, 0.05 * kMag, 0.18 * kMag);
+          }
         }
 
         // Detect Jump Start (moving off grid before 5 gantry lights go out) OR record Reaction Time after Lights Out
@@ -1658,7 +1838,7 @@ export function App() {
           });
           sim.inSlipstream = raceStep.inSlipstream;
 
-          // Trigger brief muffled impact thud + ~0.1s camera micro-shake on player contact
+          // Trigger brief muffled impact thud + ~0.1s camera micro-shake + dual-rumble haptics on player contact
           if (
             raceStep.playerImpactIntensity > 0 &&
             now - lastCollisionFeedbackTimeRef.current > 115
@@ -1666,6 +1846,12 @@ export function App() {
             lastCollisionFeedbackTimeRef.current = now;
             pose.impactShake = Math.min(1, 0.45 + raceStep.playerImpactIntensity * 0.55);
             audioRef.current?.playCollisionThud(raceStep.playerImpactIntensity);
+            queueGamepadRumble(
+              gp,
+              110,
+              Math.min(0.85, 0.24 + raceStep.playerImpactIntensity * 0.58),
+              Math.min(1, 0.34 + raceStep.playerImpactIntensity * 0.65)
+            );
           }
 
           // Queue throttled orange-white contact sparks at OBB collision point
@@ -1682,7 +1868,7 @@ export function App() {
         }
       }
 
-      prevRacing = racing;
+      prevRacing = backfireRacingActive;
       prevGear = tel.gear;
 
       audioRef.current?.update(tel.rpm, tel.speed, tel.throttle, tel.gear);
@@ -2054,6 +2240,13 @@ export function App() {
           captureCanvasRef={captureCanvasRef}
           telemetryRef={telemetryRef}
           wasDraggingRef={wasDraggingRef}
+          gamepadInputRef={gamepadInputRef}
+          gamepadThrottleBarRef={gamepadThrottleBarRef}
+          gamepadBrakeBarRef={gamepadBrakeBarRef}
+          onGamepadConnectionChange={handleGamepadConnectionChange}
+          onGamepadToggleDrs={handleToggleDrs}
+          onGamepadToggleGear={handleToggleTrackGearMode}
+          onGamepadRestart={handleRestartTrackRun}
           onStepTeam={handleStepTeam}
           onEnterDetail={handleEnterDetail}
         />
@@ -2076,6 +2269,9 @@ export function App() {
         photoMode={photoMode}
         launchState={launchState}
         trackRunHud={trackRunHud}
+        gamepadConnected={gamepadConnected}
+        gamepadThrottleBarRef={gamepadThrottleBarRef}
+        gamepadBrakeBarRef={gamepadBrakeBarRef}
         onStepTeam={handleStepTeam}
         onJumpToTeam={handleJumpToTeam}
         onEnterDetail={handleEnterDetail}
@@ -2142,6 +2338,7 @@ export function App() {
         open={teamManagerOpen}
         initialViewMode={teamModalViewMode}
         teams={teams}
+        liveriesByTeam={liveriesByTeam}
         activeTeamId={activeTeam.id}
         overLimitDetected={overLimitDetected}
         onClose={() => setTeamManagerOpen(false)}

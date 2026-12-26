@@ -79,6 +79,9 @@ interface ShowroomHUDProps {
   photoMode: boolean;
   launchState: LaunchChallengeState;
   trackRunHud: TrackRunHudState;
+  gamepadConnected: boolean;
+  gamepadThrottleBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  gamepadBrakeBarRef: React.MutableRefObject<HTMLDivElement | null>;
   onStepTeam: (delta: number) => void;
   onJumpToTeam: (targetTeamIndex: number) => void;
   onEnterDetail: () => void;
@@ -131,6 +134,9 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
   photoMode,
   launchState,
   trackRunHud,
+  gamepadConnected,
+  gamepadThrottleBarRef,
+  gamepadBrakeBarRef,
   onStepTeam,
   onJumpToTeam,
   onEnterDetail,
@@ -234,39 +240,71 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
       <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-6">
         {/* Top Bar: Left Controls | Empty Center (Clear View of 3D Starting Gantry) | Right Track Selector & Lap Timer */}
         <header className="flex items-start justify-between gap-3">
-          <div className="pointer-events-auto flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onExitTrackRun}
-              className="group flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-4 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
-            >
-              <ArrowLeft
-                className="h-4 w-4 transition-transform group-hover:-translate-x-0.5"
-                style={{ color: activeTeam.accentHex }}
-              />
-              <span>退出赛道试跑</span>
-            </button>
+          <div className="flex flex-col items-start gap-2">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onExitTrackRun}
+                className="group flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-4 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+              >
+                <ArrowLeft
+                  className="h-4 w-4 transition-transform group-hover:-translate-x-0.5"
+                  style={{ color: activeTeam.accentHex }}
+                />
+                <span>退出赛道试跑</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={onToggleTrackCam}
-              className="flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
-            >
-              <Video className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
-              <span>
-                {trackRunHud.camMode === 'chase' ? '车尾追焦' : 'T-Cam 驾驶舱'}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={onToggleTrackCam}
+                className="flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+              >
+                <Video className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
+                <span>
+                  {trackRunHud.camMode === 'chase' ? '车尾追焦' : 'T-Cam 驾驶舱'}
+                </span>
+              </button>
 
-            <button
-              type="button"
-              onClick={onRestartTrackRun}
-              title="重新发车 (快捷键 R)"
-              className="flex h-10 items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
-              <span className="hidden sm:inline">重新发车 (R)</span>
-            </button>
+              <button
+                type="button"
+                onClick={onRestartTrackRun}
+                title="重新发车 (快捷键 R / 手柄 □·X)"
+                className="flex h-10 items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
+                <span className="hidden sm:inline">重新发车 (R)</span>
+              </button>
+            </div>
+
+            {/* Gamepad Connected Corner Badge + Zero-Rerender Ref-Driven R2/L2 Linear Bars */}
+            {gamepadConnected && (
+              <div className="flex items-center gap-2.5 rounded-full border border-emerald-400/30 bg-[#070a0f]/80 px-3 py-1.5 backdrop-blur-xl shadow-lg">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium tracking-wider text-emerald-200 whitespace-nowrap">
+                  <span aria-hidden="true">🎮</span>
+                  <span>手柄已连接</span>
+                </span>
+                <div className="h-3 w-px bg-white/15" />
+                <div
+                  className="flex w-16 sm:w-20 flex-col gap-1"
+                  title="R2/RT 线性油门 (绿) · L2/LT 线性刹车 (红)"
+                >
+                  <div className="h-[2.5px] w-full overflow-hidden rounded-full bg-white/12">
+                    <div
+                      ref={gamepadThrottleBarRef}
+                      className="h-full rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                      style={{ width: '0%' }}
+                    />
+                  </div>
+                  <div className="h-[2.5px] w-full overflow-hidden rounded-full bg-white/12">
+                    <div
+                      ref={gamepadBrakeBarRef}
+                      className="h-full rounded-full bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.9)]"
+                      style={{ width: '0%' }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Top-Right Stack: Session Mode + Laps + Mute (Row 1), Circuit Selector (Row 2), Lap Timer (Row 3) */}
@@ -576,7 +614,9 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
             )}
             {trackRunHud.startPhase === 'go' && trackRunHud.reactionMs === null && (
               <div className="rounded-full border border-emerald-400/60 bg-emerald-950/85 px-5 py-1.5 font-display text-xs font-black tracking-[0.22em] text-emerald-300 backdrop-blur-md uppercase animate-pulse whitespace-nowrap">
-                LIGHTS OUT! 立即按 SPACE 弹射起步！
+                {gamepadConnected
+                  ? 'LIGHTS OUT! 立即踩 R2 / 按 SPACE 弹射起步！'
+                  : 'LIGHTS OUT! 立即按 SPACE 弹射起步！'}
               </div>
             )}
             {trackRunHud.startPhase === 'jump_start' && (
@@ -589,13 +629,15 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
                   onClick={onRestartTrackRun}
                   className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-medium text-white hover:bg-white/25 cursor-pointer"
                 >
-                  按 R 重新发车
+                  {gamepadConnected ? '按 R / □·X 重新发车' : '按 R 重新发车'}
                 </button>
               </div>
             )}
 
             <div className="hidden md:block rounded-full border border-white/10 bg-black/55 px-4 py-1.5 font-tech text-[10px] tracking-[0.2em] text-white/60 backdrop-blur-md uppercase">
-              SPACE 油门 · ← / → 转向 · ↓ / S 刹车 · D 手动DRS · G 切挡(D/R) · R 重新发车
+              {gamepadConnected
+                ? 'R2/SPACE 线性油门 · L2/S 线性刹车 · L3/←→ 转向 · R1·A/D DRS · △·Y/G 切挡 · □·X/R 重发'
+                : 'SPACE 油门 · ← / → 转向 · ↓ / S 刹车 · D 手动DRS · G 切挡(D/R) · R 重新发车'}
             </div>
           </div>
 
