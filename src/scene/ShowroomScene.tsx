@@ -904,10 +904,13 @@ const CarouselStage: React.FC<{
         );
       })}
 
-      {/* 11 Lightweight Merged AI F1 Cars in 12-Car Grand Prix Race Mode */}
-      {trackRunActive && trackSessionMode === 'race' && aiCars.length > 0 && (
-        <AiF1CarsLayer shared={shared} aiCars={aiCars} aiCarsRef={aiCarsRef} />
-      )}
+      {/* Lightweight Merged AI F1 Cars (up to 23 AI cars) with session-cached livery textures */}
+      <AiF1CarsLayer
+        shared={shared}
+        trackRunActive={trackRunActive}
+        aiCars={trackSessionMode === 'race' ? aiCars : []}
+        aiCarsRef={aiCarsRef}
+      />
     </group>
   );
 };
@@ -973,7 +976,7 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
     <Canvas
       shadows
       dpr={[1, 1.5]}
-      camera={{ position: [0, 1.52, 6.75], fov: 36, near: 0.02, far: 1100 }}
+      camera={{ position: [0, 1.52, 6.75], fov: 36, near: 0.02, far: 3600 }}
       gl={{
         antialias: true,
         preserveDrawingBuffer: true,
@@ -1008,6 +1011,7 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
           <TrackCircuitMesh
             trackId={trackId}
             sessionMode={trackSessionMode}
+            gridCarCount={1 + aiCars.length}
             teamAccentHex={activeTeam.accentHex}
             startLightsLit={trackStartLightsLit}
             trackPoseRef={trackPoseRef}

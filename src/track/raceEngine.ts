@@ -13,6 +13,7 @@ import {
   DriverProfile,
   LiveryItem,
   MAX_RACE_GRID_CARS,
+  RaceGridSize,
   RaceLapTarget,
   RaceStandingEntry,
   TeamLiveryState,
@@ -37,71 +38,206 @@ const BROADPHASE_DIST_SQ = 5.95 * 5.95;
 
 export interface RandomizedGridResult {
   playerGridSlot: number;
+  playerDriverShortCode: string;
   playerStartPose: {
     x: number;
     z: number;
     heading: number;
     sampleIdx: number;
+    initialProgress: number;
     lateralOffset: number;
   };
   aiCars: AiCarState[];
 }
 
 /**
- * Resolves the active driver for an AI team in Grand Prix mode:
- * 1) Driver explicitly bound to the team's currently selected livery (or first library livery);
- * 2) Seat #1 driver (`team.drivers[0]`);
- * 3) Fallback default rating if the team currently has 0 driver seats configured.
+ * Resolves the player's currently selected driver on their active team:
+ * 1) Driver explicitly bound to the player's equipped livery;
+ * 2) Team's #1 driver (`team.drivers[0]`);
+ * 3) Fallback team 3-letter code if team has 0 drivers.
  */
-function resolveAiActiveDriver(
+export function resolvePlayerActiveDriver(
   team: TeamConfig,
   teamSelection?: TeamLiveryState,
   teamLibrary?: LiveryItem[]
-): DriverProfile | null {
+): { driver: DriverProfile | null; shortCode: string } {
   const drivers = team.drivers;
-  if (!Array.isArray(drivers) || drivers.length === 0) return null;
+  if (!Array.isArray(drivers) || drivers.length === 0) {
+    return { driver: null, shortCode: team.code };
+  }
 
   let boundDriverId: string | null = teamSelection?.driverId ?? null;
   if (!boundDriverId && teamSelection?.liveryId && teamLibrary) {
     const matched = teamLibrary.find((item) => item.id === teamSelection.liveryId);
     boundDriverId = matched?.driverId ?? null;
   }
-  if (!boundDriverId && !teamSelection && teamLibrary?.[0]?.driverId) {
-    boundDriverId = teamLibrary[0].driverId;
+  if (!boundDriverId && teamSelection?.url && teamLibrary) {
+    const matchedByUrl = teamLibrary.find((item) => item.url === teamSelection.url);
+    boundDriverId = matchedByUrl?.driverId ?? null;
   }
 
-  if (boundDriverId) {
-    const bound = drivers.find((d) => d.id === boundDriverId);
-    if (bound) return bound;
-  }
-
-  // Default to #1 driver (seat index 0)
-  return drivers[0];
+  const chosen =
+    (boundDriverId ? drivers.find((d) => d.id === boundDriverId) : undefined) ??
+    drivers[0];
+  return {
+    driver: chosen,
+    shortCode: deriveDriverShortCode(chosen.name, chosen.shortCode),
+  };
 }
 
 /**
- * Dynamically builds up to MAX_RACE_GRID_CARS (12) starting grid slots:
- * - Always includes the player's active team;
- * - If teams.length >= 12, randomly selects 11 rival teams (12 total cars);
- * - If teams.length < 12, uses all available teams (1..teams.length cars) without out-of-bounds slots.
+ * Resolves livery (id/key + URL) for a specific AI driver on a team:
+ * 1) Livery in `teamLibrary` whose `driverId` matches `driver.id`;
+ * 2) Team's unbound default / currently selected livery or 1st library/scanned livery;
+ * 3) `null` (blank primer) if the team has no liveries.
+ */
+function resolveAiDriverLivery(
+  team: TeamConfig,
+  driver: DriverProfile | null,
+  teamSelection?: TeamLiveryState,
+  teamLibrary?: LiveryItem[]
+): { liveryKey: string | null; liveryUrl: string | null } {
+  const lib = teamLibrary ?? [];
+  const scanned = TEAM_SCANNED_LIVERIES[team.id] ?? [];
+
+  // 1. Exact driver-bound livery match
+  if (driver) {
+    const driverBound = lib.find((item) => item.driverId === driver.id && Boolean(item.url));
+    if (driverBound) {
+      return {
+        liveryKey: driverBound.id || driverBound.url,
+        liveryUrl: driverBound.url,
+      };
+    }
+    if (teamSelection?.url && teamSelection.driverId === driver.id) {
+      return {
+        liveryKey: teamSelection.liveryId || teamSelection.url,
+        liveryUrl: teamSelection.url,
+      };
+    }
+  }
+
+  // 2. Unbound team default selection (if not exclusively bound to a different driver)
+  if (
+    teamSelection?.url &&
+    (!teamSelection.driverId || teamSelection.driverId === driver?.id)
+  ) {
+    return {
+      liveryKey: teamSelection.liveryId || teamSelection.url,
+      liveryUrl: teamSelection.url,
+    };
+  }
+
+  // 3. Team's 1st livery in library (preferring generic unbound first, then lib[0])
+  const genericFirst = lib.find((item) => !item.driverId && Boolean(item.url));
+  if (genericFirst) {
+    return {
+      liveryKey: genericFirst.id || genericFirst.url,
+      liveryUrl: genericFirst.url,
+    };
+  }
+  if (lib[0]?.url) {
+    return {
+      liveryKey: lib[0].id || lib[0].url,
+      liveryUrl: lib[0].url,
+    };
+  }
+  if (scanned[0]?.url) {
+    return {
+      liveryKey: scanned[0].id || scanned[0].url,
+      liveryUrl: scanned[0].url,
+    };
+  }
+  if (teamSelection?.url) {
+    return {
+      liveryKey: teamSelection.liveryId || teamSelection.url,
+      liveryUrl: teamSelection.url,
+    };
+  }
+
+  return { liveryKey: null, liveryUrl: null };
+}
+
+interface AiEntrantSpec {
+  team: TeamConfig;
+  driver: DriverProfile | null;
+  seatTag: string;
+}
+
+/**
+ * Dynamically builds either a 12-Car or 24-Car starting grid (up to 12 teams, always including player's team):
+ * - `12 车` (`gridSize = 12`): up to 12 teams × 1 car each (player + up to 11 rival teams' #1 driver `drivers[0]`).
+ * - `24 车` (`gridSize = 24`): up to 12 teams × first 2 drivers each (`drivers[0]` & `drivers[1]`; if a team only has 1 driver, fields 1 car), up to 24 cars staggered randomly.
  */
 export function createRandomizedRaceGrid(
   circuit: CircuitGeometryData,
   playerTeamId: string,
   teams: TeamConfig[],
   activeSelections?: Record<string, TeamLiveryState>,
-  liveriesByTeam?: Record<string, LiveryItem[]>
+  liveriesByTeam?: Record<string, LiveryItem[]>,
+  gridSize: RaceGridSize = 12
 ): RandomizedGridResult {
-  const totalCars = Math.min(MAX_RACE_GRID_CARS, Math.max(1, teams.length));
+  const playerTeam = teams.find((t) => t.id === playerTeamId) ?? teams[0];
+  const playerInfo = resolvePlayerActiveDriver(
+    playerTeam,
+    activeSelections?.[playerTeam.id],
+    liveriesByTeam?.[playerTeam.id]
+  );
 
-  // Shuffle rival pool and pick (totalCars - 1) rivals
-  const rivalPool = teams.filter((t) => t.id !== playerTeamId);
+  // Select up to 11 rival teams (max 12 teams total including player's team)
+  const maxTeamsInRace = Math.min(MAX_RACE_GRID_CARS, Math.max(1, teams.length));
+  const rivalPool = teams.filter((t) => t.id !== playerTeam.id);
   for (let i = rivalPool.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [rivalPool[i], rivalPool[j]] = [rivalPool[j], rivalPool[i]];
   }
-  const selectedRivals = rivalPool.slice(0, Math.max(0, totalCars - 1));
-  const actualCarCount = 1 + selectedRivals.length;
+  const selectedRivals = rivalPool.slice(0, Math.max(0, maxTeamsInRace - 1));
+
+  const aiEntrants: AiEntrantSpec[] = [];
+
+  if (gridSize === 24) {
+    // Player's team: also field the teammate from the first 2 driver seats (if team has >= 2 drivers)
+    if (playerTeam.drivers.length >= 2) {
+      const topTwo = playerTeam.drivers.slice(0, 2);
+      const teammate =
+        topTwo.find((d) => d.id !== playerInfo.driver?.id) ?? topTwo[0];
+      if (teammate && teammate.id !== playerInfo.driver?.id) {
+        aiEntrants.push({
+          team: playerTeam,
+          driver: teammate,
+          seatTag: teammate.id,
+        });
+      }
+    }
+
+    // Rival teams: each fields up to its first 2 drivers (drivers[0] & drivers[1]; 1 driver -> 1 car)
+    for (const team of selectedRivals) {
+      if (team.drivers.length === 0) {
+        aiEntrants.push({ team, driver: null, seatTag: 'seat0' });
+      } else {
+        const seats = team.drivers.slice(0, 2);
+        seats.forEach((drv, sIdx) => {
+          aiEntrants.push({
+            team,
+            driver: drv,
+            seatTag: drv.id || `seat${sIdx}`,
+          });
+        });
+      }
+    }
+  } else {
+    // 12-Car mode: each of the up to 11 rival teams strictly fields its #1 driver (`drivers[0]`)
+    for (const team of selectedRivals) {
+      const seat1Driver = team.drivers[0] ?? null;
+      aiEntrants.push({
+        team,
+        driver: seat1Driver,
+        seatTag: seat1Driver?.id || 'seat0',
+      });
+    }
+  }
+
+  const actualCarCount = 1 + aiEntrants.length;
 
   // Fisher-Yates shuffle [0 .. actualCarCount - 1]
   const slots = Array.from({ length: actualCarCount }, (_, i) => i);
@@ -112,26 +248,24 @@ export function createRandomizedRaceGrid(
 
   const playerGridSlot = slots[0] ?? 0;
   const playerStartPose = getGridSlotPose(circuit, playerGridSlot);
-  const n = circuit.samples.length;
 
-  const aiCars: AiCarState[] = selectedRivals.map((team, idx) => {
+  const aiCars: AiCarState[] = aiEntrants.map((entrant, idx) => {
+    const { team, driver: chosenDriver, seatTag } = entrant;
     const gridSlot = slots[idx + 1];
     const p = getGridSlotPose(circuit, gridSlot);
     const teamSel = activeSelections?.[team.id];
     const teamLib = liveriesByTeam?.[team.id];
-    const activeSkin = teamSel?.url;
-    const libraryFirst = teamLib?.[0]?.url;
-    const scannedFirst = TEAM_SCANNED_LIVERIES[team.id]?.[0]?.url;
-    const resolvedLivery =
-      activeSkin !== undefined
-        ? activeSkin
-        : libraryFirst ?? scannedFirst ?? null;
+    const { liveryKey, liveryUrl } = resolveAiDriverLivery(
+      team,
+      chosenDriver,
+      teamSel,
+      teamLib
+    );
 
     const carSpeed = clampRating0To10(
       team.carSpeed,
       getBuiltinTeamDefaultSpeed(team.id)
     );
-    const chosenDriver = resolveAiActiveDriver(team, teamSel, teamLib);
     const driverSkill = clampRating0To10(
       chosenDriver?.driverSkill,
       DEFAULT_DRIVER_SKILL
@@ -142,20 +276,24 @@ export function createRandomizedRaceGrid(
 
     const carNorm = carSpeed * 0.1;
     const skillNorm = driverSkill * 0.1;
-    // Subtle race-day micro-form variance (±0.6%) so equal-rated cars still battle organically
-    const paceJitter = (Math.random() - 0.5) * 0.012;
-    const basePace = 0.76 + carNorm * 0.28 + paceJitter;
-    const cornerSkill = 0.75 + skillNorm * 0.33;
-    // Higher-skill drivers react sharper to FIA Lights Out (~80..145ms at 10 vs ~245..390ms at 0)
+    // Subtle race-day micro-form variance (±0.35%) so equal-rated cars still battle organically
+    const paceJitter = (Math.random() - 0.5) * 0.007;
+    // Calibrated real-F1 Shanghai 1:31..1:40 pace scaling:
+    // carSpeed 0..10 -> basePace 0.905..0.985; driverSkill 0..10 -> cornerSkill 0.94..1.00
+    const basePace = 0.905 + carNorm * 0.08 + paceJitter;
+    const cornerSkill = 0.94 + skillNorm * 0.06;
+    // Higher-skill drivers react sharper to FIA Lights Out (~85..150ms at 10 vs ~225..345ms at 0)
     const launchDelayMs =
-      245 - skillNorm * 165 + Math.random() * (145 - skillNorm * 80);
-    const initialProgress = p.sampleIdx > n * 0.5 ? (p.sampleIdx - n) / n : p.sampleIdx / n;
+      225 - skillNorm * 140 + Math.random() * (120 - skillNorm * 55);
 
     return {
+      id: `${team.id}__${seatTag}__${idx}`,
       teamId: team.id,
       code: team.code,
       accentHex: team.accentHex,
-      liveryUrl: resolvedLivery,
+      driverId: chosenDriver?.id ?? null,
+      liveryKey,
+      liveryUrl,
       gridSlot,
       x: p.x,
       z: p.z,
@@ -163,7 +301,7 @@ export function createRandomizedRaceGrid(
       speed: 0,
       sampleIdx: p.sampleIdx,
       lapCount: 1,
-      totalProgress: initialProgress,
+      totalProgress: p.initialProgress,
       lateralOffset: p.lateralOffset,
       targetLane: p.lateralOffset,
       carSpeed,
@@ -179,7 +317,12 @@ export function createRandomizedRaceGrid(
     };
   });
 
-  return { playerGridSlot, playerStartPose, aiCars };
+  return {
+    playerGridSlot,
+    playerDriverShortCode: playerInfo.shortCode,
+    playerStartPose,
+    aiCars,
+  };
 }
 
 interface ObbHitResult {
@@ -356,8 +499,14 @@ export function stepAiCarsAndCollisions(params: {
     const skillNorm = driverSkill * 0.1; // 0..1
 
     const elapsedLaunchSec = Math.max(0, (now - lightsOutTime - ai.launchDelayMs) / 1000);
+    const elapsedRaceSec = Math.max(0, (now - lightsOutTime) / 1000);
     const inLaunchPhase = elapsedLaunchSec < 2.35;
-    const gridColumnLane = ai.gridSlot % 2 === 0 ? -3.8 : 3.8;
+    // Smooth Turn-1 & Launch anti-rear-end spacing guard active for the first ~7.5s after Lights Out
+    const launchTrafficGuard =
+      elapsedRaceSec < 4.5
+        ? 1.0
+        : Math.max(0, 1 - (elapsedRaceSec - 4.5) / 3.2);
+    const gridColumnLane = ai.gridSlot % 2 === 0 ? -3.85 : 3.85;
 
     const sCurr = samples[ai.sampleIdx];
 
@@ -387,30 +536,38 @@ export function stepAiCarsAndCollisions(params: {
       recordNearby(other.x, other.z, other.speed);
     }
 
-    // Hardware straight speed ratio: 0 -> ~76% player pace, 5 -> ~90%, 10 -> ~104%
-    const hwSpeedRatio = Math.max(0.74, 0.76 + carNorm * 0.28 + ai.paceJitter);
+    // Hardware straight speed ratio (keeps non-DRS ~300 & DRS ~335 excitement intact):
+    // carSpeed 0 -> ~90.5% player top speed, 5 -> ~94.5%, 10 -> ~98.5%
+    const hwSpeedRatio = Math.max(0.895, 0.905 + carNorm * 0.08 + ai.paceJitter);
 
-    // Local curvature (1/R in m^-1) to detect straightaways vs cornering load
+    // Local curvature (1/R in m^-1) across ~14m..28m ahead to detect straightaways vs cornering load
+    const nearStep1 = Math.max(2, Math.round(14 / avgSegLen));
+    const nearStep2 = Math.max(4, Math.round(28 / avgSegLen));
     const nearCurvMax = Math.max(
       sCurr.curvature,
-      samples[(ai.sampleIdx + 3) % n].curvature,
-      samples[(ai.sampleIdx + 6) % n].curvature
+      samples[(ai.sampleIdx + nearStep1) % n].curvature,
+      samples[(ai.sampleIdx + nearStep2) % n].curvature
     );
     const kappaNear = nearCurvMax / curvArcLen;
 
-    // Aerodynamic + mechanical lateral cornering grip ceiling (m/s^2), calibrated to match player track physics
-    const carGripFactor = 0.65 + carNorm * 0.43; // 0.65 .. 1.08
-    const driverCornerFactor = 0.75 + skillNorm * 0.33; // 0.75 .. 1.08
-    const maxLatAccelMs2 = 120.0 * carGripFactor * driverCornerFactor;
+    // Real-F1 mechanical + aerodynamic downforce corner speed curve (v_apex = C * kappa^-0.618):
+    // - Tight hairpins (R ~26m, kappa ~0.038): ~83..93 km/h
+    // - Snail / medium corners (R ~42..60m, kappa ~0.017..0.024): ~117..142 km/h
+    // - High-speed sweepers (R ~100..160m, kappa ~0.006..0.010): ~190..226 km/h
+    const carCornerScale = 0.94 + carNorm * 0.06; // 0.94 .. 1.00
+    const driverCornerScale = 0.94 + skillNorm * 0.06; // 0.94 .. 1.00
+    const cornerApexCoeff = 3.39 * carCornerScale * driverCornerScale;
+    const cornerAeroExp = 0.618;
 
-    // Kinematic braking lookahead: higher driverSkill brakes MUCH later & harder into hairpins/90° corners
-    const planBrakeMs2 = 12.5 + skillNorm * 11.2; // 12.5 m/s^2 (early cautious) -> 23.7 m/s^2 (late-braking demon)
+    // Heavy F1 braking deceleration (25.0..31.5 m/s^2 -> AI stays flat-out until ~150m/115m brake boards, then brakes hard!)
+    const planBrakeMs2 = 25.0 + skillNorm * 6.5;
+    const brakeLookaheadSamples = Math.max(30, Math.ceil(220 / avgSegLen));
     let cornerSpeedCap = 420;
-    for (let k = 0; k <= 26; k += 2) {
+    for (let k = 0; k <= brakeLookaheadSamples; k += 1) {
       const c = samples[(ai.sampleIdx + k) % n].curvature;
       const kappa = c / curvArcLen;
-      if (kappa > 0.0025) {
-        const vApexMs = Math.sqrt(maxLatAccelMs2 / kappa);
+      if (kappa > 0.0032) {
+        const vApexMs = cornerApexCoeff * Math.pow(kappa, -cornerAeroExp);
         const distAhead = k * avgSegLen;
         const vAllowKmh =
           3.6 * Math.sqrt(vApexMs * vApexMs + 2 * planBrakeMs2 * distAhead);
@@ -426,8 +583,8 @@ export function stepAiCarsAndCollisions(params: {
       !ai.finished &&
       !inLaunchPhase &&
       ai.speed >= 192 &&
-      kappaNear < 0.0108 &&
-      cornerSpeedCap >= prelimNonDrsTop - 10;
+      kappaNear < 0.0075 &&
+      cornerSpeedCap >= prelimNonDrsTop - 12;
 
     // Detect AI slipstream draft behind any car 5m..34m ahead within 2.55m lateral cone
     let aiInSlipstream = false;
@@ -471,14 +628,15 @@ export function stepAiCarsAndCollisions(params: {
     };
 
     // Forward radar: high-skill drivers spot slower cars up to 32m ahead to set up slipstream + late pull-out
-    const blockerScanDist = 19.5 + skillNorm * 12.5;
+    const blockerScanDist = 19.5 + skillNorm * 12.5 + launchTrafficGuard * 4.5;
+    const blockerLatCone = 2.22 + launchTrafficGuard * 0.22;
     let closestBlocker: NearbyCarSlot | null = null;
     for (let k = 0; k < nearbyLen; k++) {
       const nb = scratchNearby[k];
       if (
         nb.fwdDist > 1.2 &&
         nb.fwdDist < blockerScanDist &&
-        Math.abs(nb.latPos - ai.lateralOffset) < 2.22
+        Math.abs(nb.latPos - ai.lateralOffset) < blockerLatCone
       ) {
         if (!closestBlocker || nb.fwdDist < closestBlocker.fwdDist) {
           closestBlocker = nb;
@@ -486,9 +644,11 @@ export function stepAiCarsAndCollisions(params: {
       }
     }
 
-    // Signed upcoming turn direction (+ right turn, - left turn) for inside-apex preference & low-skill wide drift
+    // Speed-adaptive Pure Pursuit apex lookahead (in physical meters) for inside-apex preference & low-skill wide drift
+    const apexLookaheadMeters = 22 + (ai.speed / 3.6) * 0.34;
+    const apexLookaheadSteps = Math.max(5, Math.round(apexLookaheadMeters / avgSegLen));
     const signedTurn = normalizeAngleRad(
-      samples[(ai.sampleIdx + 7) % n].heading - sCurr.heading
+      samples[(ai.sampleIdx + apexLookaheadSteps) % n].heading - sCurr.heading
     );
     const turnIntensity = Math.min(1, Math.abs(signedTurn) / 0.36);
 
@@ -566,21 +726,44 @@ export function stepAiCarsAndCollisions(params: {
               ai.targetLane = ai.lateralOffset;
             }
           }
+        } else if (
+          elapsedLaunchSec > 0.85 &&
+          bumperGap < 11.5 &&
+          ai.speed > closestBlocker.fwdSpeed + 4
+        ) {
+          // Gentle launch micro-line offset when car ahead starts slower, avoiding Turn-1 accordion rear-ends
+          const microStep = 1.65;
+          const nudgeLeft = Math.max(-maxLaneOffset, gridColumnLane - microStep);
+          const nudgeRight = Math.min(maxLaneOffset, gridColumnLane + microStep);
+          if (gridColumnLane < 0 && isLaneFree(nudgeLeft)) {
+            ai.targetLane = nudgeLeft;
+          } else if (gridColumnLane > 0 && isLaneFree(nudgeRight)) {
+            ai.targetLane = nudgeRight;
+          } else if (isLaneFree(0)) {
+            ai.targetLane = 0;
+          } else {
+            ai.targetLane = gridColumnLane;
+          }
         } else {
           ai.targetLane = gridColumnLane;
         }
       }
 
-      // ANTI-REAR-END SPEED CONTROL (only while nose still overlaps blocker laterally < 2.04m):
-      // High-skill drivers pressure closely (~1.9..5.5m gap); low-skill drivers lift off much earlier (~4.0..11.2m)
+      // ANTI-REAR-END SPEED CONTROL (enhanced with early-lap launchTrafficGuard to prevent T1 pile-ups):
+      const closingSpeed = Math.max(0, ai.speed - closestBlocker.fwdSpeed);
+      const launchGapPad =
+        launchTrafficGuard * (2.4 + (closingSpeed / 42) * 3.6);
       const safeGap =
-        (4.0 - skillNorm * 2.1) + (ai.speed / 300) * (7.2 - skillNorm * 3.7);
-      const checkGap = safeGap + 3.6;
+        (4.0 - skillNorm * 2.1) +
+        (ai.speed / 300) * (7.2 - skillNorm * 3.7) +
+        launchGapPad;
+      const checkGap = safeGap + 3.6 + launchTrafficGuard * 2.8;
+      const overlapLatLimit = 2.04 + launchTrafficGuard * 0.22;
       if (
-        Math.abs(closestBlocker.latPos - ai.lateralOffset) < 2.04 &&
+        Math.abs(closestBlocker.latPos - ai.lateralOffset) < overlapLatLimit &&
         bumperGap < checkGap
       ) {
-        const minCloseGap = 1.95 - skillNorm * 0.55; // 1.40m .. 1.95m
+        const minCloseGap = 1.95 - skillNorm * 0.55 + launchTrafficGuard * 1.15;
         let followSpeedCap: number;
         if (bumperGap <= minCloseGap) {
           followSpeedCap = Math.max(0, closestBlocker.fwdSpeed - (16 - skillNorm * 5));
@@ -636,7 +819,7 @@ export function stepAiCarsAndCollisions(params: {
             Math.min(maxLaneOffset, ai.lateralOffset + awaySign * yieldShift)
           );
           ai.targetLane += (yieldLane - ai.targetLane) * Math.min(1, dt * 2.6);
-          targetSpeed *= 1 - (0.5 - skillNorm) * 0.065;
+          targetSpeed *= 1 - (0.5 - skillNorm) * 0.038;
         } else if (skillNorm >= 0.65) {
           // HIGH-SKILL WHEEL-TO-WHEEL HOLD: stands ground firmly on racing line with zero throttle lift!
           ai.overtakeHoldUntil = Math.max(ai.overtakeHoldUntil, now + 360);
@@ -685,17 +868,17 @@ export function stepAiCarsAndCollisions(params: {
       }
     }
 
-    // Power-unit acceleration & corner-exit traction (`carSpeed` + `driverSkill`)
+    // Power-unit acceleration & corner-exit traction (`carSpeed` + `driverSkill`, full-throttle exit punch)
     if (ai.speed < targetSpeed) {
       const launchScale = inLaunchPhase
-        ? (0.58 + 0.42 * (elapsedLaunchSec / 2.35)) * (0.9 + skillNorm * 0.16)
+        ? (0.58 + 0.42 * (elapsedLaunchSec / 2.35)) * (0.93 + skillNorm * 0.1)
         : 1.0;
-      const carAccelScale = 0.72 + carNorm * 0.36; // 0.72 .. 1.08
-      const driverTractionScale = 0.91 + skillNorm * 0.15; // 0.91 .. 1.06
+      const carAccelScale = 0.875 + carNorm * 0.11; // 0.875 .. 0.985
+      const driverTractionScale = 0.915 + skillNorm * 0.08; // 0.915 .. 0.995
       // Low-skill drivers hesitate slightly getting back on full throttle while still loaded in a tight corner
       const cornerExitHesitation =
-        kappaNear > 0.018 ? 1 - (1 - skillNorm) * 0.18 : 1.0;
-      const slipstreamAccelBoost = aiInSlipstream ? 1.09 + skillNorm * 0.06 : 1.0;
+        kappaNear > 0.016 ? 1 - (1 - skillNorm) * 0.085 : 1.0;
+      const slipstreamAccelBoost = aiInSlipstream ? 1.08 + skillNorm * 0.05 : 1.0;
       const totalAccelScale =
         carAccelScale *
         driverTractionScale *
@@ -704,15 +887,17 @@ export function stepAiCarsAndCollisions(params: {
 
       const baseAccel =
         ai.speed < 100
-          ? 44.0 * totalAccelScale
+          ? 43.0 * totalAccelScale
           : ai.speed < 200
-          ? 38.5 * totalAccelScale
-          : (aiDrsActive ? 30.5 : 19.5) * totalAccelScale;
+          ? 37.5 * totalAccelScale
+          : (aiDrsActive ? 29.5 : 18.8) * totalAccelScale;
 
       ai.speed = Math.min(targetSpeed, ai.speed + baseAccel * launchScale * dt);
     } else {
+      // Crisp F1 carbon-ceramic heavy braking matching kinematic braking curve at 150m/100m boards
       const brakeRate =
-        155 + skillNorm * 85 + (ai.speed - targetSpeed) * (2.2 + skillNorm * 0.9);
+        planBrakeMs2 * 3.6 * 1.12 +
+        (ai.speed - targetSpeed) * (1.8 + skillNorm * 0.6);
       ai.speed = Math.max(0, Math.max(targetSpeed, ai.speed - brakeRate * dt));
     }
 
@@ -754,19 +939,32 @@ export function stepAiCarsAndCollisions(params: {
     ai.x = cx + nx * ai.lateralOffset;
     ai.z = cz + nz * ai.lateralOffset;
 
-    // Smooth heading interpolation + slight yaw into active lane change
+    // Speed-adaptive Pure Pursuit heading lookahead along spline + target lane so high-speed sweepers track cleanly
+    const pursuitLookaheadMeters = 14 + speedMs * 0.28;
+    const pursuitExactIdx = (exactIdx + pursuitLookaheadMeters / avgSegLen) % n;
+    const pIdx0 = Math.floor(pursuitExactIdx) % n;
+    const pIdx1 = (pIdx0 + 1) % n;
+    const pFrac = pursuitExactIdx - Math.floor(pursuitExactIdx);
+    const ps0 = samples[pIdx0];
+    const ps1 = samples[pIdx1];
+    const px =
+      ps0.x + (ps1.x - ps0.x) * pFrac + (ps0.nx + (ps1.nx - ps0.nx) * pFrac) * ai.targetLane;
+    const pz =
+      ps0.z + (ps1.z - ps0.z) * pFrac + (ps0.nz + (ps1.nz - ps0.nz) * pFrac) * ai.targetLane;
+
     const hDiff = normalizeAngleRad(s1.heading - s0.heading);
-    const laneYaw =
-      speedMs > 2
-        ? Math.max(
-            -0.15,
-            Math.min(
-              0.15,
-              (-(clampedLatDelta / Math.max(0.01, dt)) / Math.max(8, speedMs)) * 0.45
-            )
-          )
-        : 0;
-    const targetHeading = s0.heading + hDiff * frac + laneYaw;
+    const splineHeading = s0.heading + hDiff * frac;
+    const pursuitDx = px - ai.x;
+    const pursuitDz = pz - ai.z;
+    const pursuitHeading =
+      pursuitDx * pursuitDx + pursuitDz * pursuitDz > 1.0
+        ? Math.atan2(pursuitDx, pursuitDz)
+        : splineHeading;
+    const pursuitDelta = Math.max(
+      -0.22,
+      Math.min(0.22, normalizeAngleRad(pursuitHeading - splineHeading))
+    );
+    const targetHeading = splineHeading + pursuitDelta * 0.55;
     const curDiff = normalizeAngleRad(targetHeading - ai.heading);
     ai.heading += curDiff * Math.min(1, dt * 12.5);
 
@@ -891,7 +1089,7 @@ export function stepAiCarsAndCollisions(params: {
         }
 
         // Apply velocity response & feedback once per colliding pair per frame
-        const pairKey = i * 32 + j;
+        const pairKey = i * 64 + j;
         if (!scratchHandledPairs.has(pairKey)) {
           scratchHandledPairs.add(pairKey);
 
@@ -1079,11 +1277,12 @@ export function stepAiCarsAndCollisions(params: {
 }
 
 /**
- * Computes live P1..P12 race standings sorted by finish time (for finished cars)
- * or continuous totalProgress (for cars still racing).
+ * Computes live P1..P24 race standings sorted by finish time (for finished cars)
+ * or continuous totalProgress (for cars still racing), carrying each driver's 3-letter `shortCode`.
  */
 export function computeRaceStandings(params: {
   playerTeam: TeamConfig;
+  playerDriverShortCode?: string;
   playerPose: TrackCarPose;
   playerTotalProgress: number;
   playerFinished: boolean;
@@ -1092,6 +1291,7 @@ export function computeRaceStandings(params: {
 }): RaceStandingEntry[] {
   const {
     playerTeam,
+    playerDriverShortCode,
     playerPose,
     playerTotalProgress,
     playerFinished,
@@ -1099,12 +1299,24 @@ export function computeRaceStandings(params: {
     aiCars,
   } = params;
 
+  const fallbackPlayerDriver = playerTeam.drivers[0];
+  const resolvedPlayerShort =
+    playerDriverShortCode ||
+    (fallbackPlayerDriver
+      ? deriveDriverShortCode(
+          fallbackPlayerDriver.name,
+          fallbackPlayerDriver.shortCode
+        )
+      : playerTeam.code);
+
   type SortableEntry = Omit<RaceStandingEntry, 'position'> & { progress: number };
 
   const all: SortableEntry[] = [
     {
+      id: 'player',
       teamId: playerTeam.id,
       code: playerTeam.code,
+      shortCode: resolvedPlayerShort,
       accentHex: playerTeam.accentHex,
       isPlayer: true,
       x: playerPose.x,
@@ -1115,8 +1327,10 @@ export function computeRaceStandings(params: {
       progress: playerTotalProgress,
     },
     ...aiCars.map((ai) => ({
+      id: ai.id,
       teamId: ai.teamId,
       code: ai.code,
+      shortCode: ai.driverShortCode || ai.code,
       accentHex: ai.accentHex,
       isPlayer: false,
       x: ai.x,
@@ -1138,9 +1352,11 @@ export function computeRaceStandings(params: {
   });
 
   return all.map((entry, idx) => ({
+    id: entry.id,
     position: idx + 1,
     teamId: entry.teamId,
     code: entry.code,
+    shortCode: entry.shortCode,
     accentHex: entry.accentHex,
     isPlayer: entry.isPlayer,
     x: entry.x,

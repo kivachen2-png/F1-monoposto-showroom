@@ -43,7 +43,7 @@ import {
   CameraPresetId,
   LaunchChallengeState,
   LiveryItem,
-  MAX_RACE_GRID_CARS,
+  RaceGridSize,
   RaceLapTarget,
   TeamLiveryState,
   TelemetryState,
@@ -102,6 +102,7 @@ interface ShowroomHUDProps {
   onStartTrackRun: () => void;
   onSelectTrack: (id: TrackId) => void;
   onSelectSessionMode: (mode: TrackSessionMode) => void;
+  onSelectRaceGridSize: (gridSize: RaceGridSize) => void;
   onSelectRaceLaps: (laps: RaceLapTarget) => void;
   onRestartTrackRun: () => void;
   onExitTrackRun: () => void;
@@ -157,6 +158,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
   onStartTrackRun,
   onSelectTrack,
   onSelectSessionMode,
+  onSelectRaceGridSize,
   onSelectRaceLaps,
   onRestartTrackRun,
   onExitTrackRun,
@@ -234,18 +236,22 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
   const gearLabel =
     telemetry.gear === -1 ? 'R' : telemetry.gear === 0 ? 'N' : String(telemetry.gear);
 
-  // TRACK RUN Dedicated Driving HUD (Top Lap Timer + Corner Minimap + Chase/T-Cam Toggle + Telemetry)
+  // TRACK RUN Dedicated Driving HUD (Full Left P1..P24 Standings + Right Minimap above D/R & Speedometer)
   if (mode === 'detail' && trackRunHud.active) {
+    const allStandings = trackRunHud.standings;
+    const playerStandingPos =
+      allStandings.find((s) => s.isPlayer)?.position ?? 1;
+
     return (
-      <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-6">
-        {/* Top Bar: Left Controls | Empty Center (Clear View of 3D Starting Gantry) | Right Track Selector & Lap Timer */}
+      <div className="pointer-events-none fixed inset-0 z-20 p-3.5 sm:p-5">
+        {/* ==================== TOP BAR: LEFT CONTROLS | CLEAR GANTRY CENTER | RIGHT LAP TIMER ==================== */}
         <header className="flex items-start justify-between gap-3">
-          <div className="flex flex-col items-start gap-2">
+          <div className="flex flex-col items-start gap-1.5">
             <div className="pointer-events-auto flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onExitTrackRun}
-                className="group flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-4 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+                className="group flex h-9 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
               >
                 <ArrowLeft
                   className="h-4 w-4 transition-transform group-hover:-translate-x-0.5"
@@ -257,7 +263,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
               <button
                 type="button"
                 onClick={onToggleTrackCam}
-                className="flex h-10 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+                className="flex h-9 items-center gap-2 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
               >
                 <Video className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
                 <span>
@@ -269,7 +275,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
                 type="button"
                 onClick={onRestartTrackRun}
                 title="重新发车 (快捷键 R / 手柄 □·X)"
-                className="flex h-10 items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+                className="flex h-9 items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" style={{ color: activeTeam.accentHex }} />
                 <span className="hidden sm:inline">重新发车 (R)</span>
@@ -278,7 +284,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
 
             {/* Gamepad Connected Corner Badge + Zero-Rerender Ref-Driven R2/L2 Linear Bars */}
             {gamepadConnected && (
-              <div className="flex items-center gap-2.5 rounded-full border border-emerald-400/30 bg-[#070a0f]/80 px-3 py-1.5 backdrop-blur-xl shadow-lg">
+              <div className="flex items-center gap-2.5 rounded-full border border-emerald-400/30 bg-[#070a0f]/80 px-3 py-1 backdrop-blur-xl shadow-lg">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium tracking-wider text-emerald-200 whitespace-nowrap">
                   <span aria-hidden="true">🎮</span>
                   <span>手柄已连接</span>
@@ -309,16 +315,13 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
 
           {/* Top-Right Stack: Session Mode + Laps + Mute (Row 1), Circuit Selector (Row 2), Lap Timer (Row 3) */}
           <div className="flex flex-col items-end gap-1.5">
-            {/* Row 1: Practice / 12-Car Race Mode Switcher + Lap Count (1/3/5) + Mute */}
+            {/* Row 1: Practice / Grand Prix Race Mode + 12/24 Grid Size + Lap Count (1/3/5) + Mute */}
             <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
               <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-xl shadow-lg">
                 {(
                   [
                     { id: 'practice', label: '单人练习' },
-                    {
-                      id: 'race',
-                      label: `${Math.min(MAX_RACE_GRID_CARS, Math.max(1, teams.length))} 车正赛`,
-                    },
+                    { id: 'race', label: '正赛模式' },
                   ] as const
                 ).map((m) => {
                   const active = trackRunHud.sessionMode === m.id;
@@ -351,35 +354,69 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
               </div>
 
               {trackRunHud.sessionMode === 'race' && (
-                <div className="flex items-center gap-0.5 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-xl shadow-lg">
-                  {([1, 3, 5] as const).map((laps) => {
-                    const active = trackRunHud.raceTotalLaps === laps;
-                    return (
-                      <button
-                        key={laps}
-                        type="button"
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          onSelectRaceLaps(laps);
-                        }}
-                        className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
-                          active
-                            ? 'bg-white/20 text-white'
-                            : 'text-white/50 hover:text-white/90'
-                        }`}
-                      >
-                        {laps} 圈
-                      </button>
-                    );
-                  })}
-                </div>
+                <>
+                  {/* 12-Car / 24-Car Full Grid Switcher */}
+                  <div className="flex items-center gap-0.5 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-xl shadow-lg">
+                    {([12, 24] as const).map((gridSize) => {
+                      const active = trackRunHud.raceGridSize === gridSize;
+                      return (
+                        <button
+                          key={gridSize}
+                          type="button"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            onSelectRaceGridSize(gridSize);
+                          }}
+                          className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-semibold tracking-wider transition cursor-pointer ${
+                            active
+                              ? 'text-white'
+                              : 'text-white/50 hover:text-white/90'
+                          }`}
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: `${activeTeam.accentHex}33`,
+                                  border: `1px solid ${activeTeam.accentHex}99`,
+                                }
+                              : { border: '1px solid transparent' }
+                          }
+                        >
+                          {gridSize} 车
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-0.5 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-xl shadow-lg">
+                    {([1, 3, 5] as const).map((laps) => {
+                      const active = trackRunHud.raceTotalLaps === laps;
+                      return (
+                        <button
+                          key={laps}
+                          type="button"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            onSelectRaceLaps(laps);
+                          }}
+                          className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                            active
+                              ? 'bg-white/20 text-white'
+                              : 'text-white/50 hover:text-white/90'
+                          }`}
+                        >
+                          {laps} 圈
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
               )}
 
               <button
                 type="button"
                 onClick={onToggleMute}
                 title={isMuted ? '开启引擎声浪' : '静音引擎声浪'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white/80 backdrop-blur-md transition hover:border-white/40 hover:text-white cursor-pointer"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white/80 backdrop-blur-md transition hover:border-white/40 hover:text-white cursor-pointer"
               >
                 {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
               </button>
@@ -418,7 +455,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
             </div>
 
             {/* Row 3: Crisp Non-Overlapping F1 Lap Timer Card */}
-            <div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-[#070a0f]/85 px-4 py-1.5 backdrop-blur-xl shadow-xl">
+            <div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-[#070a0f]/85 px-3.5 py-1.5 backdrop-blur-xl shadow-xl">
               <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <Timer className="h-3.5 w-3.5 shrink-0" style={{ color: activeTeam.accentHex }} />
                 <span className="font-tech text-[10px] tracking-[0.16em] text-white/45 uppercase">
@@ -465,71 +502,82 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
 
             {/* Subtle Yellow OFF TRACK / Cyan SLIPSTREAM Pills */}
             {trackRunHud.isOffTrack && (
-              <div className="flex items-center gap-1.5 rounded-full border border-amber-400/70 bg-amber-950/80 px-3.5 py-1 font-display text-[11px] font-bold tracking-[0.2em] text-amber-300 backdrop-blur-md uppercase shadow-lg animate-pulse whitespace-nowrap">
+              <div className="flex items-center gap-1.5 rounded-full border border-amber-400/70 bg-amber-950/80 px-3 py-0.5 font-display text-[10.5px] font-bold tracking-[0.18em] text-amber-300 backdrop-blur-md uppercase shadow-lg animate-pulse whitespace-nowrap">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                 <span>OFF TRACK · 限速 75</span>
               </div>
             )}
             {trackRunHud.inSlipstream && !trackRunHud.isOffTrack && (
-              <div className="flex items-center gap-1.5 rounded-full border border-cyan-400/70 bg-cyan-950/80 px-3.5 py-1 font-display text-[10px] font-bold tracking-[0.2em] text-cyan-200 backdrop-blur-md uppercase shadow-lg whitespace-nowrap">
+              <div className="flex items-center gap-1.5 rounded-full border border-cyan-400/70 bg-cyan-950/80 px-3 py-0.5 font-display text-[10px] font-bold tracking-[0.18em] text-cyan-200 backdrop-blur-md uppercase shadow-lg whitespace-nowrap">
                 <span>SLIPSTREAM · 尾流加速</span>
               </div>
             )}
           </div>
         </header>
 
-        {/* Left Broadcast F1 Live Timing Tower (12-Car Race Mode Only) */}
-        {trackRunHud.sessionMode === 'race' && trackRunHud.standings.length > 0 && (
-          <aside className="pointer-events-none my-auto flex flex-col self-start rounded-2xl border border-white/12 bg-[#06090e]/78 px-2.5 py-2 backdrop-blur-xl shadow-2xl w-[124px]">
-            <div className="mb-1.5 flex items-center justify-between border-b border-white/10 pb-1 font-tech text-[9px] font-bold tracking-[0.18em] text-white/50 uppercase">
-              <span>LIVE POS</span>
-              <span style={{ color: activeTeam.accentHex }}>
-                P{trackRunHud.standings.find((s) => s.isPlayer)?.position ?? 1}
-              </span>
-            </div>
-            <div className="flex flex-col gap-0.5">
-              {trackRunHud.standings.map((row) => (
-                <div
-                  key={row.teamId}
-                  className={`flex items-center justify-between rounded-md px-1.5 py-0.5 text-[11px] transition-colors ${
-                    row.isPlayer ? 'font-bold text-white' : 'text-white/75'
-                  }`}
-                  style={
-                    row.isPlayer
-                      ? {
-                          backgroundColor: `${row.accentHex}33`,
-                          border: `1px solid ${row.accentHex}99`,
-                        }
-                      : { border: '1px solid transparent' }
-                  }
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span className="w-3.5 text-right font-mono text-[10px] text-white/55 tabular-nums">
-                      {row.position}
-                    </span>
-                    <span
-                      className="h-3 w-1 rounded-full shrink-0"
-                      style={{ backgroundColor: row.accentHex }}
-                    />
-                    <span className="font-display text-[11px] tracking-wider">
-                      {row.code}
-                    </span>
+        {/* ==================== LEFT FULL-COLUMN LIVE TIMING TOWER (ALL P1..P24 DRIVERS, ZERO ELLIPSIS) ==================== */}
+        {trackRunHud.sessionMode === 'race' && allStandings.length > 0 && (
+          <div
+            className={`fixed left-3.5 sm:left-5 ${
+              gamepadConnected ? 'top-[88px] sm:top-[96px]' : 'top-[54px] sm:top-[62px]'
+            } bottom-3.5 sm:bottom-5 flex items-center pointer-events-none`}
+          >
+            <aside className="flex max-h-full w-[124px] sm:w-[132px] flex-col rounded-2xl border border-white/12 bg-[#06090e]/82 px-2 py-1.5 backdrop-blur-xl shadow-2xl">
+              <div className="mb-1 flex items-center justify-between border-b border-white/10 pb-1 font-tech text-[9px] font-bold tracking-[0.14em] text-white/50 uppercase shrink-0">
+                <span>STANDINGS</span>
+                <span style={{ color: activeTeam.accentHex }}>
+                  P{playerStandingPos}/{allStandings.length}
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-[1px] overflow-y-auto">
+                {allStandings.map((row) => (
+                  <div
+                    key={row.id}
+                    className={`flex h-[17px] items-center justify-between rounded px-1.5 text-[10px] leading-none transition-colors ${
+                      row.isPlayer ? 'font-bold text-white' : 'text-white/80'
+                    }`}
+                    style={
+                      row.isPlayer
+                        ? {
+                            backgroundColor: `${row.accentHex}38`,
+                            border: `1px solid ${row.accentHex}aa`,
+                          }
+                        : { border: '1px solid transparent' }
+                    }
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-[22px] text-left font-mono text-[9.5px] tabular-nums shrink-0 ${
+                          row.isPlayer ? 'text-white font-bold' : 'text-white/55'
+                        }`}
+                      >
+                        P{row.position}
+                      </span>
+                      <span
+                        className="h-2.5 w-1 rounded-full shrink-0"
+                        style={{ backgroundColor: row.accentHex }}
+                      />
+                      <span className="font-display text-[10px] tracking-wider truncate">
+                        {row.shortCode}
+                      </span>
+                    </div>
+                    {row.isPlayer && (
+                      <span
+                        className="rounded px-1 py-[1px] text-[7.5px] font-bold leading-none tracking-wider text-black shrink-0"
+                        style={{ backgroundColor: row.accentHex }}
+                      >
+                        YOU
+                      </span>
+                    )}
                   </div>
-                  {row.isPlayer && (
-                    <span
-                      className="rounded px-1 text-[8px] font-bold tracking-wider text-black"
-                      style={{ backgroundColor: row.accentHex }}
-                    >
-                      YOU
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          </aside>
+                ))}
+              </div>
+            </aside>
+          </div>
         )}
 
-        {/* Checkered-Flag Race Finish Result Card */}
+        {/* ==================== CHECKERED-FLAG RACE FINISH RESULT CARD ==================== */}
         {trackRunHud.sessionMode === 'race' && trackRunHud.raceFinished && (
           <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-black/45 backdrop-blur-sm p-4">
             <div
@@ -549,7 +597,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
                 P{trackRunHud.raceFinishPosition ?? 1}
               </div>
               <div className="mt-1 text-xs font-medium tracking-wider text-white/75">
-                {activeTeam.name} · {trackRunHud.raceTotalLaps} 圈正赛
+                {activeTeam.name} · {trackRunHud.standings.length} 车 · {trackRunHud.raceTotalLaps} 圈正赛
               </div>
 
               <div className="mt-5 grid w-full grid-cols-2 gap-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3">
@@ -592,71 +640,73 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
           </div>
         )}
 
-        {/* Bottom Row: Corner Minimap | Start Banner + Keybind Hint | Live Digital Speedometer */}
-        <footer className="flex items-end justify-between gap-4">
-          <TrackMinimap
-            trackId={trackRunHud.trackId}
-            carX={trackRunHud.carX}
-            carZ={trackRunHud.carZ}
-            carHeading={trackRunHud.carHeading}
-            teamAccentHex={activeTeam.accentHex}
-            standings={
-              trackRunHud.sessionMode === 'race' ? trackRunHud.standings : undefined
-            }
-          />
-
-          <div className="flex flex-col items-center gap-2 pb-1">
-            {/* Live Gantry Start Banner positioned cleanly above bottom hint bar */}
-            {trackRunHud.startPhase === 'countdown' && (
-              <div className="rounded-full border border-red-500/40 bg-red-950/75 px-4 py-1 font-display text-[11px] font-bold tracking-[0.18em] text-red-200 backdrop-blur-md uppercase whitespace-nowrap">
-                WAIT FOR LIGHTS OUT · 等待龙门架五灯熄灭 ({trackRunHud.startLightsLit}/5)
-              </div>
-            )}
-            {trackRunHud.startPhase === 'go' && trackRunHud.reactionMs === null && (
-              <div className="rounded-full border border-emerald-400/60 bg-emerald-950/85 px-5 py-1.5 font-display text-xs font-black tracking-[0.22em] text-emerald-300 backdrop-blur-md uppercase animate-pulse whitespace-nowrap">
-                {gamepadConnected
-                  ? 'LIGHTS OUT! 立即踩 R2 / 按 SPACE 弹射起步！'
-                  : 'LIGHTS OUT! 立即按 SPACE 弹射起步！'}
-              </div>
-            )}
-            {trackRunHud.startPhase === 'jump_start' && (
-              <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-red-500/70 bg-red-950/85 px-4 py-1.5 backdrop-blur-md whitespace-nowrap">
-                <span className="font-display text-xs font-black tracking-[0.18em] text-red-300 uppercase">
-                  JUMP START 抢跑！
-                </span>
-                <button
-                  type="button"
-                  onClick={onRestartTrackRun}
-                  className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-medium text-white hover:bg-white/25 cursor-pointer"
-                >
-                  {gamepadConnected ? '按 R / □·X 重新发车' : '按 R 重新发车'}
-                </button>
-              </div>
-            )}
-
-            <div className="hidden md:block rounded-full border border-white/10 bg-black/55 px-4 py-1.5 font-tech text-[10px] tracking-[0.2em] text-white/60 backdrop-blur-md uppercase">
-              {gamepadConnected
-                ? 'R2/SPACE 线性油门 · L2/S 线性刹车 · L3/←→ 转向 · R1·A/D DRS · △·Y/G 切挡 · □·X/R 重发'
-                : 'SPACE 油门 · ← / → 转向 · ↓ / S 刹车 · D 手动DRS · G 切挡(D/R) · R 重新发车'}
+        {/* ==================== BOTTOM CENTER: GANTRY START BANNER + KEYBIND HINT ==================== */}
+        <div className="fixed bottom-3.5 sm:bottom-5 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2">
+          {trackRunHud.startPhase === 'countdown' && (
+            <div className="rounded-full border border-red-500/40 bg-red-950/75 px-4 py-1 font-display text-[11px] font-bold tracking-[0.18em] text-red-200 backdrop-blur-md uppercase whitespace-nowrap">
+              WAIT FOR LIGHTS OUT · 等待龙门架五灯熄灭 ({trackRunHud.startLightsLit}/5)
             </div>
+          )}
+          {trackRunHud.startPhase === 'go' && trackRunHud.reactionMs === null && (
+            <div className="rounded-full border border-emerald-400/60 bg-emerald-950/85 px-5 py-1.5 font-display text-xs font-black tracking-[0.22em] text-emerald-300 backdrop-blur-md uppercase animate-pulse whitespace-nowrap">
+              {gamepadConnected
+                ? 'LIGHTS OUT! 立即踩 R2 / 按 SPACE 弹射起步！'
+                : 'LIGHTS OUT! 立即按 SPACE 弹射起步！'}
+            </div>
+          )}
+          {trackRunHud.startPhase === 'jump_start' && (
+            <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-red-500/70 bg-red-950/85 px-4 py-1.5 backdrop-blur-md whitespace-nowrap">
+              <span className="font-display text-xs font-black tracking-[0.18em] text-red-300 uppercase">
+                JUMP START 抢跑！
+              </span>
+              <button
+                type="button"
+                onClick={onRestartTrackRun}
+                className="rounded-full bg-white/15 px-2.5 py-0.5 text-[10px] font-medium text-white hover:bg-white/25 cursor-pointer"
+              >
+                {gamepadConnected ? '按 R / □·X 重新发车' : '按 R 重新发车'}
+              </button>
+            </div>
+          )}
+
+          <div className="hidden lg:block rounded-full border border-white/10 bg-black/55 px-4 py-1.5 font-tech text-[10px] tracking-[0.18em] text-white/60 backdrop-blur-md uppercase whitespace-nowrap">
+            {gamepadConnected
+              ? 'R2/SPACE 线性油门 · L2/S 线性刹车 · L3/←→ 转向 · R1·A/D DRS · △·Y/G 切挡 · □·X/R 重发'
+              : 'SPACE 油门 · ← / → 转向 · ↓ / S 刹车 · D 手动DRS · G 切挡(D/R) · R 重新发车'}
+          </div>
+        </div>
+
+        {/* ==================== BOTTOM RIGHT: 2D TRACK MINIMAP (ABOVE) + D/R GEAR + SPEEDOMETER ==================== */}
+        <div className="fixed right-3.5 bottom-3.5 sm:right-5 sm:bottom-5 flex flex-col items-end text-right">
+          {/* Compact 2D Circuit Minimap aligned flush to right edge directly above D/R gear switch */}
+          <div className="mb-2">
+            <TrackMinimap
+              trackId={trackRunHud.trackId}
+              carX={trackRunHud.carX}
+              carZ={trackRunHud.carZ}
+              carHeading={trackRunHud.carHeading}
+              teamAccentHex={activeTeam.accentHex}
+              standings={
+                trackRunHud.sessionMode === 'race' ? trackRunHud.standings : undefined
+              }
+              compact
+            />
           </div>
 
-          {/* Right Live Telemetry Cluster: Cyber Skewed D/R Gear Selector + DRS + 000 Speedometer + RPM */}
-          <div className="flex flex-col items-end text-right">
-            {/* F1 Cyber Skewed Dual-Segment [ D · N/1-8 ] | [ R ] Gear Selector */}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onToggleTrackGearMode();
-              }}
-              title="切换前进 (D) / 倒挡 (R) (快捷键 G)"
-              className="pointer-events-auto group mb-2.5 flex w-[164px] sm:w-[186px] items-stretch gap-1.5 -skew-x-12 rounded-xl border border-white/15 bg-[#070a0f]/85 p-1.5 backdrop-blur-xl shadow-2xl transition hover:border-white/30 cursor-pointer select-none"
-              style={{
-                backgroundImage:
-                  'repeating-linear-gradient(135deg, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0.03) 2px, transparent 2px, transparent 5px)',
-              }}
-            >
+          {/* F1 Cyber Skewed Dual-Segment [ D · N/1-8 ] | [ R ] Gear Selector */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleTrackGearMode();
+            }}
+            title="切换前进 (D) / 倒挡 (R) (快捷键 G)"
+            className="pointer-events-auto group mb-2 flex w-[158px] sm:w-[176px] items-stretch gap-1.5 -skew-x-12 rounded-xl border border-white/15 bg-[#070a0f]/85 p-1.5 backdrop-blur-xl shadow-2xl transition hover:border-white/30 cursor-pointer select-none"
+            style={{
+              backgroundImage:
+                'repeating-linear-gradient(135deg, rgba(255,255,255,0.03) 0px, rgba(255,255,255,0.03) 2px, transparent 2px, transparent 5px)',
+            }}
+          >
               {/* Segment 1: D · Live Gear (N / 1-8) */}
               <div
                 className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 transition-all duration-200 ${
@@ -812,8 +862,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
                 );
               })}
             </div>
-          </div>
-        </footer>
+        </div>
       </div>
     );
   }

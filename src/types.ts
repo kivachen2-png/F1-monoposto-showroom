@@ -88,13 +88,17 @@ export type TrackStartPhase = 'countdown' | 'go' | 'jump_start';
 export type TrackGearMode = 'D' | 'R';
 export type TrackSessionMode = 'practice' | 'race';
 export type RaceLapTarget = 1 | 3 | 5;
+export type RaceGridSize = 12 | 24;
 
 export interface AiCarState {
+  id: string;
   teamId: string;
   code: string;
   accentHex: string;
+  driverId: string | null;
+  liveryKey: string | null;
   liveryUrl: string | null;
-  gridSlot: number; // 0..11 (P1..P12)
+  gridSlot: number; // 0..23 (P1..P24)
   x: number;
   z: number;
   heading: number;
@@ -117,9 +121,11 @@ export interface AiCarState {
 }
 
 export interface RaceStandingEntry {
+  id: string;
   position: number;
   teamId: string;
   code: string;
+  shortCode: string; // 3-letter FIA driver code (e.g. VER, NOR, ZHO)
   accentHex: string;
   isPlayer: boolean;
   x: number;
@@ -134,6 +140,7 @@ export interface TrackRunHudState {
   trackId: TrackId;
   sessionMode: TrackSessionMode;
   raceTotalLaps: RaceLapTarget;
+  raceGridSize: RaceGridSize;
   camMode: TrackCameraMode;
   gearMode: TrackGearMode;
   startPhase: TrackStartPhase;
@@ -148,6 +155,7 @@ export interface TrackRunHudState {
   carZ: number;
   carHeading: number;
   playerGridSlot: number;
+  playerDriverShortCode: string;
   standings: RaceStandingEntry[];
   raceFinished: boolean;
   raceFinishPosition: number | null;
@@ -163,6 +171,7 @@ export interface LaunchChallengeState {
 
 export const MAX_TEAMS = 20;
 export const MAX_RACE_GRID_CARS = 12;
+export const MAX_FULL_RACE_GRID_CARS = 24;
 
 export interface DriverProfile {
   id: string;

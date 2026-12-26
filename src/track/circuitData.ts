@@ -103,10 +103,10 @@ function buildCircuitFromPoints(
 
   pts = runCyclicSmooth(pts, 6);
 
-  // 3. Extra targeted local smoothing wherever turning radius is tighter than TRACK_HALF_WIDTH + 4m
-  // so inner boundary ribbons NEVER kink or self-intersect at hairpins (e.g., T1-T4 Snail, T14, T16)
+  // 3. Extra targeted local smoothing wherever turning radius is tighter than TRACK_HALF_WIDTH + 4.5m
+  // so inner boundary ribbons & outer walls NEVER kink or self-intersect at hairpins (e.g., T1-T4 Snail, T14, T16)
   const minSafeRadius = TRACK_HALF_WIDTH + 4.5;
-  for (let iter = 0; iter < 18; iter++) {
+  for (let iter = 0; iter < 90; iter++) {
     let needsMore = false;
     const nextPts = pts.map((p) => ({ ...p }));
     for (let i = 0; i < N; i++) {
@@ -143,7 +143,7 @@ function buildCircuitFromPoints(
   }
 
   // Rebuild smoothed CatmullRomCurve3 from downsampled smoothed centerline
-  const curveStep = Math.max(1, Math.floor(N / 96));
+  const curveStep = Math.max(1, Math.floor(N / 120));
   const smoothedCurvePts: THREE.Vector3[] = [];
   for (let i = 0; i < N; i += curveStep) {
     smoothedCurvePts.push(new THREE.Vector3(pts[i].x, 0, pts[i].z));
@@ -286,54 +286,59 @@ const PRACTICE_1_POINTS: [number, number][] = [
 ];
 
 /**
- * 2. 上海国际赛车场 (Shanghai International Circuit T1-T16, iconic "上" layout)
+ * 2. 上海国际赛车场 (Shanghai International Circuit T1-T16, authentic ~5.451 km full-length scale)
+ * Scaled uniformly on X/Z from original 3693.45m spline by ~1.467395x (keeping road width 25.6m unchanged)
+ * so smoothed centerline totalLength === 5451.0m.
  * -Z is North/Up, +X is East/Right: Clockwise from Start/Finish -> T1-T4 Snail (right) ->
  * T5-T6 -> T7-T10 -> T11-T13 -> Ultra-Long Back Straight -> T14-T15 Hairpin -> T16
  */
+const SHANGHAI_SCALE_FACTOR = 1.46739544;
+const SH_S = S * SHANGHAI_SCALE_FACTOR;
+
 const SHANGHAI_POINTS: [number, number][] = [
-  [0, 0],             // START / FINISH on Main Pit Straight
-  [14 * S, -58 * S],  // Main straight acceleration toward T1
-  [26 * S, -118 * S], // Braking zone into T1
-  [34 * S, -162 * S], // T1 wide sweeping right-hand entry (Snail)
-  [60 * S, -174 * S], // T1-T2 top crest of Snail
-  [76 * S, -152 * S], // T2 tightening right-hander
-  [64 * S, -126 * S], // T3 inner snail hairpin
-  [46 * S, -140 * S], // T3-T4 snail hook
-  [48 * S, -108 * S], // T4 exit turning left onto T5
-  [92 * S, -96 * S],  // T5 fast right-hand kink
-  [158 * S, -108 * S],// Fast run to T6
-  [196 * S, -88 * S], // T6 hairpin apex (top-right arm of "上")
-  [186 * S, -54 * S], // T6 exit heading back left
-  [122 * S, -60 * S], // Approach into T7-T8
-  [78 * S, -42 * S],  // T7-T8 left-hand sweeper
-  [86 * S, 4 * S],    // Downward flowing link
-  [104 * S, 38 * S],  // T9 sweeping right
-  [58 * S, 56 * S],   // T10 tight left-hander
-  [68 * S, 94 * S],   // Exit toward T11-T13
-  [142 * S, 96 * S],  // Straight into T11
-  [178 * S, 96 * S],  // T11 entry
-  [190 * S, 72 * S],  // T12 upper hook
-  [222 * S, 90 * S],  // T13 banked sweeping right-hander
-  [206 * S, 130 * S], // T13 exit onto ultra-long back straight
-  [115 * S, 138 * S], // Ultra-long back DRS straight (mid-right)
-  [25 * S, 138 * S],  // Ultra-long back DRS straight (mid-left)
-  [-65 * S, 150 * S], // Heavy braking into T14
-  [-116 * S, 124 * S],// T14-T15 tight hairpin (bottom-left)
-  [-86 * S, 108 * S], // T15 exit toward T16
-  [-32 * S, 108 * S], // Approach into T16
-  [-8 * S, 76 * S],   // T16 final left-hand corner onto main straight
-  [-4 * S, 36 * S],   // Final sprint to Start / Finish
+  [0, 0],                   // START / FINISH on Main Pit Straight
+  [14 * SH_S, -58 * SH_S],  // Main straight acceleration toward T1
+  [26 * SH_S, -118 * SH_S], // Braking zone into T1
+  [34 * SH_S, -162 * SH_S], // T1 wide sweeping right-hand entry (Snail)
+  [60 * SH_S, -174 * SH_S], // T1-T2 top crest of Snail
+  [76 * SH_S, -152 * SH_S], // T2 tightening right-hander
+  [64 * SH_S, -126 * SH_S], // T3 inner snail hairpin
+  [46 * SH_S, -140 * SH_S], // T3-T4 snail hook
+  [48 * SH_S, -108 * SH_S], // T4 exit turning left onto T5
+  [92 * SH_S, -96 * SH_S],  // T5 fast right-hand kink
+  [158 * SH_S, -108 * SH_S],// Fast run to T6
+  [196 * SH_S, -88 * SH_S], // T6 hairpin apex (top-right arm of "上")
+  [186 * SH_S, -54 * SH_S], // T6 exit heading back left
+  [122 * SH_S, -60 * SH_S], // Approach into T7-T8
+  [78 * SH_S, -42 * SH_S],  // T7-T8 left-hand sweeper
+  [86 * SH_S, 4 * SH_S],    // Downward flowing link
+  [104 * SH_S, 38 * SH_S],  // T9 sweeping right
+  [58 * SH_S, 56 * SH_S],   // T10 tight left-hander
+  [68 * SH_S, 94 * SH_S],   // Exit toward T11-T13
+  [142 * SH_S, 96 * SH_S],  // Straight into T11
+  [178 * SH_S, 96 * SH_S],  // T11 entry
+  [190 * SH_S, 72 * SH_S],  // T12 upper hook
+  [222 * SH_S, 90 * SH_S],  // T13 banked sweeping right-hander
+  [206 * SH_S, 130 * SH_S], // T13 exit onto ultra-long back straight
+  [115 * SH_S, 138 * SH_S], // Ultra-long back DRS straight (mid-right)
+  [25 * SH_S, 138 * SH_S],  // Ultra-long back DRS straight (mid-left)
+  [-65 * SH_S, 150 * SH_S], // Heavy braking into T14
+  [-116 * SH_S, 124 * SH_S],// T14-T15 tight hairpin (bottom-left)
+  [-86 * SH_S, 108 * SH_S], // T15 exit toward T16
+  [-32 * SH_S, 108 * SH_S], // Approach into T16
+  [-8 * SH_S, 76 * SH_S],   // T16 final left-hand corner onto main straight
+  [-4 * SH_S, 36 * SH_S],   // Final sprint to Start / Finish
 ];
 
 export const TRACK_CIRCUITS: Record<TrackId, CircuitGeometryData> = {
   practice1: buildCircuitFromPoints('practice1', '练习圈 1', '练习圈 1', PRACTICE_1_POINTS, 640),
-  shanghai: buildCircuitFromPoints('shanghai', '上海国际赛车场', '上海国际赛车场', SHANGHAI_POINTS, 720),
+  shanghai: buildCircuitFromPoints('shanghai', '上海国际赛车场', '上海国际赛车场', SHANGHAI_POINTS, 1080),
 };
 
 /**
  * Strict local progress-window closest-point lookup along the active circuit samples array.
- * Searches ONLY backward 5 samples to forward 20 samples around currentTrackIdx (modulo N),
- * with NO global brute-force scan — prevents snapping across tight loops like Shanghai T1–T4 Snail.
+ * Adapts window size proportionally to circuit sample count (~2.4% of lap forward, ~0.65% backward)
+ * with NO global brute-force scan — prevents high-speed sample skipping while never snapping across tight loops like Shanghai T1–T4 Snail.
  */
 export function findClosestTrackSample(
   samples: TrackSample[],
@@ -347,8 +352,10 @@ export function findClosestTrackSample(
   let bestIdx = ((currentTrackIdx % n) + n) % n;
   let bestDistSq = Infinity;
 
-  const minOffset = isReversing ? -20 : -5;
-  const maxOffset = isReversing ? 5 : 20;
+  const fwdSpan = Math.min(32, Math.max(20, Math.round(n * 0.024)));
+  const backSpan = Math.min(10, Math.max(5, Math.round(n * 0.0065)));
+  const minOffset = isReversing ? -fwdSpan : -backSpan;
+  const maxOffset = isReversing ? backSpan : fwdSpan;
 
   for (let offset = minOffset; offset <= maxOffset; offset++) {
     const idx = (((currentTrackIdx + offset) % n) + n) % n;
@@ -368,26 +375,72 @@ export function findClosestTrackSample(
 }
 
 /**
- * Compute world pose for any of the 12 staggered 2-column F1 starting grid slots (slot 0 = P1 .. 11 = P12)
- * behind the Start/Finish line along the active circuit.
+ * Compute world pose for any staggered 2-column F1 starting grid slot (slot 0 = P1 .. 23 = P24)
+ * behind the Start/Finish line along the active circuit using continuous arc-length interpolation
+ * so 24 cars never quantize-bunch, overlap, or touch grid lines.
  */
 export function getGridSlotPose(
   circuit: CircuitGeometryData,
   slotIndex: number
-): { x: number; z: number; heading: number; sampleIdx: number; lateralOffset: number } {
-  const n = circuit.samples.length;
-  const avgSeg = circuit.totalLength / n;
-  const distBack = 6.5 + slotIndex * 8.0;
-  const stepsBack = Math.round(distBack / Math.max(0.5, avgSeg));
-  const sampleIdx = (((n - (stepsBack % n)) % n) + n) % n;
-  const s = circuit.samples[sampleIdx];
-  // Alternating left (-3.8m) and right (+3.8m) staggered F1 starting grid columns
-  const lateralOffset = slotIndex % 2 === 0 ? -3.8 : 3.8;
+): {
+  x: number;
+  z: number;
+  heading: number;
+  sampleIdx: number;
+  initialProgress: number;
+  lateralOffset: number;
+} {
+  const samples = circuit.samples;
+  const n = samples.length;
+  // Generous 8.4m per staggered slot (= 16.8m center-to-center in same column for 5.42m cars -> >11.3m clear gap)
+  const distBack = 6.8 + slotIndex * 8.4;
+
+  let remaining = distBack;
+  let currIdx = 0;
+  let prevIdx = n - 1;
+  let segLen = 1;
+
+  for (let step = 0; step < n; step++) {
+    currIdx = (((-step) % n) + n) % n;
+    prevIdx = (((currIdx - 1) % n) + n) % n;
+    const sCurr = samples[currIdx];
+    const sPrev = samples[prevIdx];
+    segLen = Math.hypot(sCurr.x - sPrev.x, sCurr.z - sPrev.z) || 1;
+    if (remaining <= segLen || step === n - 1) {
+      break;
+    }
+    remaining -= segLen;
+  }
+
+  // Position lies `(segLen - remaining) / segLen` forward from prevIdx toward currIdx
+  const frac = Math.max(0, Math.min(1, (segLen - remaining) / segLen));
+  const s0 = samples[prevIdx];
+  const s1 = samples[currIdx];
+
+  const cx = s0.x + (s1.x - s0.x) * frac;
+  const cz = s0.z + (s1.z - s0.z) * frac;
+  let nx = s0.nx + (s1.nx - s0.nx) * frac;
+  let nz = s0.nz + (s1.nz - s0.nz) * frac;
+  const nLen = Math.hypot(nx, nz) || 1;
+  nx /= nLen;
+  nz /= nLen;
+
+  let hDiff = s1.heading - s0.heading;
+  while (hDiff > Math.PI) hDiff -= Math.PI * 2;
+  while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+  const heading = s0.heading + hDiff * frac;
+
+  const exactSamplePos = prevIdx + frac;
+  const initialProgress = (exactSamplePos - n) / n;
+
+  // Alternating left (-3.85m) and right (+3.85m) staggered F1 starting grid columns
+  const lateralOffset = slotIndex % 2 === 0 ? -3.85 : 3.85;
   return {
-    x: s.x + s.nx * lateralOffset,
-    z: s.z + s.nz * lateralOffset,
-    heading: s.heading,
-    sampleIdx,
+    x: cx + nx * lateralOffset,
+    z: cz + nz * lateralOffset,
+    heading,
+    sampleIdx: prevIdx,
+    initialProgress,
     lateralOffset,
   };
 }

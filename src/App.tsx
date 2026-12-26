@@ -34,6 +34,7 @@ import {
 import {
   computeRaceStandings,
   createRandomizedRaceGrid,
+  resolvePlayerActiveDriver,
   stepAiCarsAndCollisions,
 } from './track/raceEngine';
 import {
@@ -50,6 +51,7 @@ import {
   LaunchChallengeState,
   LiveryItem,
   PaintFinish,
+  RaceGridSize,
   RaceLapTarget,
   TeamLiveryState,
   TelemetryState,
@@ -211,10 +213,11 @@ export function App() {
     zeroTo200Ms: null,
   });
 
-  // TRACK RUN (F1 Circuit Test Drive & 12-Car Grand Prix Race Mode) state & high-frequency refs
+  // TRACK RUN (F1 Circuit Test Drive & 12/24-Car Grand Prix Race Mode) state & high-frequency refs
   const [trackRunActive, setTrackRunActive] = useState<boolean>(false);
   const [trackId, setTrackId] = useState<TrackId>('practice1');
   const [trackSessionMode, setTrackSessionMode] = useState<TrackSessionMode>('practice');
+  const [raceGridSize, setRaceGridSize] = useState<RaceGridSize>(12);
   const [raceTotalLaps, setRaceTotalLaps] = useState<RaceLapTarget>(3);
   const [aiCars, setAiCars] = useState<AiCarState[]>([]);
   const [trackCamMode, setTrackCamMode] = useState<TrackCameraMode>('chase');
@@ -224,6 +227,7 @@ export function App() {
     trackId: 'practice1',
     sessionMode: 'practice',
     raceTotalLaps: 3,
+    raceGridSize: 12,
     camMode: 'chase',
     gearMode: 'D',
     startPhase: 'countdown',
@@ -238,6 +242,7 @@ export function App() {
     carZ: 0,
     carHeading: 0,
     playerGridSlot: 0,
+    playerDriverShortCode: 'DRV',
     standings: [],
     raceFinished: false,
     raceFinishPosition: null,
@@ -247,7 +252,9 @@ export function App() {
   const trackRunActiveRef = useRef<boolean>(false);
   const trackIdRef = useRef<TrackId>('practice1');
   const trackSessionModeRef = useRef<TrackSessionMode>('practice');
+  const raceGridSizeRef = useRef<RaceGridSize>(12);
   const raceTotalLapsRef = useRef<RaceLapTarget>(3);
+  const playerDriverShortCodeRef = useRef<string>('DRV');
   const aiCarsRef = useRef<AiCarState[]>([]);
   // Always holds the active circuit's CatmullRomCurve3, centerline samples, and startSample
   const trackDataRef = useRef<CircuitGeometryData>(TRACK_CIRCUITS['practice1']);
@@ -821,7 +828,8 @@ export function App() {
     (
       targetTrackId: TrackId,
       targetSessionMode: TrackSessionMode = trackSessionModeRef.current,
-      targetLaps: RaceLapTarget = raceTotalLapsRef.current
+      targetLaps: RaceLapTarget = raceTotalLapsRef.current,
+      targetGridSize: RaceGridSize = raceGridSizeRef.current
     ) => {
       clearTrackStartTimers();
       isHoldingRef.current = false;
@@ -832,6 +840,7 @@ export function App() {
       trackDataRef.current = circuit;
       trackSessionModeRef.current = targetSessionMode;
       raceTotalLapsRef.current = targetLaps;
+      raceGridSizeRef.current = targetGridSize;
       const savedBest = bestLapsByTrackRef.current[targetTrackId];
 
       let startX = circuit.startSample.x;
@@ -842,6 +851,11 @@ export function App() {
       let crossedInitialStart = true;
       let initialProgress = 0;
       let spawnedAi: AiCarState[] = [];
+      let playerShortCode = resolvePlayerActiveDriver(
+        activeTeamRef.current,
+        teamLiveriesRef.current[activeTeamRef.current.id],
+        liveriesByTeamRef.current[activeTeamRef.current.id]
+      ).shortCode;
 
       if (targetSessionMode === 'race') {
         const grid = createRandomizedRaceGrid(
@@ -849,19 +863,21 @@ export function App() {
           activeTeamRef.current.id,
           teamsRef.current,
           teamLiveriesRef.current,
-          liveriesByTeamRef.current
+          liveriesByTeamRef.current,
+          targetGridSize
         );
         playerGridSlot = grid.playerGridSlot;
+        playerShortCode = grid.playerDriverShortCode;
         startX = grid.playerStartPose.x;
         startZ = grid.playerStartPose.z;
         startHeading = grid.playerStartPose.heading;
         startSampleIdx = grid.playerStartPose.sampleIdx;
         crossedInitialStart = startSampleIdx < n * 0.5;
-        initialProgress =
-          startSampleIdx > n * 0.5 ? (startSampleIdx - n) / n : startSampleIdx / n;
+        initialProgress = grid.playerStartPose.initialProgress;
         spawnedAi = grid.aiCars;
       }
 
+      playerDriverShortCodeRef.current = playerShortCode;
       aiCarsRef.current = spawnedAi;
       setAiCars(spawnedAi);
 
@@ -917,6 +933,7 @@ export function App() {
         targetSessionMode === 'race'
           ? computeRaceStandings({
               playerTeam: activeTeamRef.current,
+              playerDriverShortCode: playerShortCode,
               playerPose: trackPoseRef.current,
               playerTotalProgress: initialProgress,
               playerFinished: false,
@@ -931,6 +948,7 @@ export function App() {
         trackId: targetTrackId,
         sessionMode: targetSessionMode,
         raceTotalLaps: targetLaps,
+        raceGridSize: targetGridSize,
         camMode: trackCamModeRef.current,
         gearMode: 'D',
         startPhase: 'countdown',
@@ -945,6 +963,7 @@ export function App() {
         carZ: startZ,
         carHeading: startHeading,
         playerGridSlot,
+        playerDriverShortCode: playerShortCode,
         standings: initialStandings,
         raceFinished: false,
         raceFinishPosition: null,
@@ -1005,7 +1024,8 @@ export function App() {
     beginTrackStartSequence(
       trackIdRef.current,
       trackSessionModeRef.current,
-      raceTotalLapsRef.current
+      raceTotalLapsRef.current,
+      raceGridSizeRef.current
     );
   }, [clearLaunchTimers, beginTrackStartSequence]);
 
@@ -1020,7 +1040,8 @@ export function App() {
         beginTrackStartSequence(
           nextTrackId,
           trackSessionModeRef.current,
-          raceTotalLapsRef.current
+          raceTotalLapsRef.current,
+          raceGridSizeRef.current
         );
       }
     },
@@ -1034,7 +1055,30 @@ export function App() {
       setTrackSessionMode(nextMode);
       if (trackRunActiveRef.current) {
         audioRef.current?.unlock();
-        beginTrackStartSequence(trackIdRef.current, nextMode, raceTotalLapsRef.current);
+        beginTrackStartSequence(
+          trackIdRef.current,
+          nextMode,
+          raceTotalLapsRef.current,
+          raceGridSizeRef.current
+        );
+      }
+    },
+    [beginTrackStartSequence]
+  );
+
+  const handleSelectRaceGridSize = useCallback(
+    (nextGridSize: RaceGridSize) => {
+      if (nextGridSize === raceGridSizeRef.current && trackRunActiveRef.current) return;
+      raceGridSizeRef.current = nextGridSize;
+      setRaceGridSize(nextGridSize);
+      if (trackRunActiveRef.current && trackSessionModeRef.current === 'race') {
+        audioRef.current?.unlock();
+        beginTrackStartSequence(
+          trackIdRef.current,
+          'race',
+          raceTotalLapsRef.current,
+          nextGridSize
+        );
       }
     },
     [beginTrackStartSequence]
@@ -1047,7 +1091,12 @@ export function App() {
       setRaceTotalLaps(nextLaps);
       if (trackRunActiveRef.current && trackSessionModeRef.current === 'race') {
         audioRef.current?.unlock();
-        beginTrackStartSequence(trackIdRef.current, 'race', nextLaps);
+        beginTrackStartSequence(
+          trackIdRef.current,
+          'race',
+          nextLaps,
+          raceGridSizeRef.current
+        );
       }
     },
     [beginTrackStartSequence]
@@ -1059,7 +1108,8 @@ export function App() {
     beginTrackStartSequence(
       trackIdRef.current,
       trackSessionModeRef.current,
-      raceTotalLapsRef.current
+      raceTotalLapsRef.current,
+      raceGridSizeRef.current
     );
   }, [beginTrackStartSequence]);
 
@@ -1663,19 +1713,65 @@ export function App() {
         sim.steerInput += (targetSteer - sim.steerInput) * Math.min(1, dt * steerFilterRate);
         pose.steerAngleDeg = sim.steerInput * 25;
 
-        // Pure Pursuit lookahead point (8 samples ahead on centerline) — directional assist only, never overrides player speed
-        const targetPt = samples[(sim.sampleIdx + 8) % n];
+        // Speed-adaptive Pure Pursuit lookahead point (26m..50m ahead on centerline) — directional assist only, never overrides player speed
+        const avgSegLen = Math.max(1, activeCircuit.totalLength / n);
+        const lookaheadMeters = 26 + speedRatio * 24;
+        const lookaheadSteps = Math.max(6, Math.round(lookaheadMeters / avgSegLen));
+        const targetPt = samples[(sim.sampleIdx + lookaheadSteps) % n];
 
         const speedMs = tel.speed / 3.6;
         if (speedMs > 0.25) {
           // Subtle trail-braking front-axle bite: light L2 braking settles the nose into corner entry
-          const trailBrakeGrip = 1 + brakeAmount * (1 - brakeAmount * 0.55) * 0.12;
+          const trailBrakeGrip = 1 + brakeAmount * (1 - brakeAmount * 0.55) * 0.14;
           const highSpeedSteerCurve = usingAnalogSteer
             ? 3.45 - 2.28 * Math.pow(speedRatio, 1.18)
             : 3.45 - 2.15 * Math.pow(speedRatio, 1.25);
-          const turnRate =
+          const rawTurnRate =
             highSpeedSteerCurve * trailBrakeGrip * Math.min(1, speedMs / 4.2);
-          pose.heading += sim.steerInput * turnRate * sim.moveDir * dt;
+
+          if (sim.moveDir === 1) {
+            // Realistic F1 mechanical + aerodynamic lateral grip limit (~2.55G at 80 km/h -> ~5.0G at 280+ km/h):
+            // Entering a tight hairpin too hot without braking naturally causes progressive front-end understeer (推头/外抛)
+            // and tyre cornering scrub instead of 240 km/h instant rotation, while keeping 0% drag on straights!
+            const aeroGripProgress = Math.min(1, Math.max(0, (tel.speed - 70) / 210));
+            const maxLatAccelMs2 =
+              (25.2 + 24.8 * Math.pow(aeroGripProgress, 1.12)) * trailBrakeGrip;
+            const gripMaxTurnRate = maxLatAccelMs2 / Math.max(4.5, speedMs);
+
+            const absSteer = Math.abs(sim.steerInput);
+            const demandedTurnRate = absSteer * rawTurnRate;
+            const effectiveTurnRate = Math.min(demandedTurnRate, gripMaxTurnRate);
+            pose.heading += Math.sign(sim.steerInput) * effectiveTurnRate * dt;
+
+            // High-speed cornering tyre scrub & understeer overload drag (strictly 0 when |steerInput| <= 0.16 on straights)
+            if (absSteer > 0.16 && tel.speed > 72) {
+              const actualLatAccel = effectiveTurnRate * speedMs;
+              const understeerOverload = Math.max(
+                0,
+                demandedTurnRate / Math.max(0.1, gripMaxTurnRate) - 0.94
+              );
+              const cornerLoadNorm = Math.max(0, (actualLatAccel - 17.5) / 31.0);
+              const steerBlend = Math.min(1, (absSteer - 0.16) / 0.45);
+              const cornerScrubDecel =
+                (cornerLoadNorm * cornerLoadNorm * 24.0 +
+                  Math.min(1.6, understeerOverload) * 56.0) *
+                steerBlend;
+              tel.speed = Math.max(72, tel.speed - cornerScrubDecel * dt);
+
+              // Subtle front-tyre scrub haptic tick on gamepad when pushing deep into understeer
+              if (
+                understeerOverload > 0.28 &&
+                tel.speed > 105 &&
+                now - lastKerbRumbleTimeRef.current > 165
+              ) {
+                lastKerbRumbleTimeRef.current = now;
+                const uMag = Math.min(1, understeerOverload * 0.7);
+                queueGamepadRumble(gp, 45, 0.03 * uMag, 0.12 * uMag);
+              }
+            }
+          } else {
+            pose.heading += sim.steerInput * rawTurnRate * sim.moveDir * dt;
+          }
 
           // Subtle Pure Pursuit micro-stabilization (~25% weight, capped angle, forward only):
           // Gently steadies slight straight-line drift when not steering, but NEVER turns corners for the player.
@@ -1792,6 +1888,7 @@ export function App() {
                   sim.raceTotalTimeMs = now - (sim.lightsOutTime || sim.lapStartTime);
                   const finalStandings = computeRaceStandings({
                     playerTeam: activeTeamRef.current,
+                    playerDriverShortCode: playerDriverShortCodeRef.current,
                     playerPose: pose,
                     playerTotalProgress: sim.lapCount + sim.sampleIdx / n,
                     playerFinished: true,
@@ -1884,6 +1981,7 @@ export function App() {
           const liveStandings = isRace
             ? computeRaceStandings({
                 playerTeam: activeTeamRef.current,
+                playerDriverShortCode: playerDriverShortCodeRef.current,
                 playerPose: pose,
                 playerTotalProgress: sim.totalProgress,
                 playerFinished: sim.raceFinished,
@@ -1896,6 +1994,7 @@ export function App() {
             trackId: trackIdRef.current,
             sessionMode: trackSessionModeRef.current,
             raceTotalLaps: raceTotalLapsRef.current,
+            raceGridSize: raceGridSizeRef.current,
             camMode: trackCamModeRef.current,
             gearMode: sim.gearMode,
             startPhase: sim.startPhase,
@@ -1910,6 +2009,7 @@ export function App() {
             carZ: pose.z,
             carHeading: pose.heading,
             playerGridSlot: sim.playerGridSlot,
+            playerDriverShortCode: playerDriverShortCodeRef.current,
             standings: liveStandings,
             raceFinished: sim.raceFinished,
             raceFinishPosition: sim.raceFinishPosition,
@@ -2303,6 +2403,7 @@ export function App() {
         onStartTrackRun={handleStartTrackRun}
         onSelectTrack={handleSelectTrack}
         onSelectSessionMode={handleSelectSessionMode}
+        onSelectRaceGridSize={handleSelectRaceGridSize}
         onSelectRaceLaps={handleSelectRaceLaps}
         onRestartTrackRun={handleRestartTrackRun}
         onExitTrackRun={handleExitTrackRun}
