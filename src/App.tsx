@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Upload, X } from 'lucide-react';
 import { ShowroomScene } from './scene/ShowroomScene';
 import { ShowroomHUD } from './components/ShowroomHUD';
@@ -11,6 +11,7 @@ import { F1EngineAudio } from './audio/engineAudio';
 import {
   clampRating0To10,
   cloneDefaultTeams,
+  DEFAULT_DRIVER_SKILL,
   DEFAULT_TEAMS,
   getBuiltinTeamDefaultSpeed,
   MAX_TEAMS,
@@ -32,8 +33,13 @@ import {
   TRACK_WALL_LIMIT,
 } from './track/circuitData';
 import {
+  CarPerformanceProfile,
+  computeCarLateralGripMs2,
+  computeCarStraightAccel,
+  computeCornerExitTractionMul,
   computeRaceStandings,
   createRandomizedRaceGrid,
+  getCarPerformance,
   resolvePlayerActiveDriver,
   stepAiCarsAndCollisions,
 } from './track/raceEngine';
@@ -43,6 +49,17 @@ import {
   GamepadRuntimeState,
   queueGamepadRumble,
 } from './track/gamepadInput';
+import {
+  calibrateTiltCenter,
+  createInitialTiltState,
+  detachTiltOrientationListener,
+  loadSavedControlMode,
+  requestTiltPermissionFromUserGesture,
+  saveControlMode,
+  TiltPermissionStatus,
+  TiltRuntimeState,
+  toggleTiltDirection,
+} from './track/tiltInput';
 import {
   AiCarState,
   AppMode,
@@ -58,6 +75,7 @@ import {
   TireCompound,
   TrackCameraMode,
   TrackCarPose,
+  TrackControlMode,
   TrackGearMode,
   TrackId,
   TrackRunHudState,
@@ -292,6 +310,48 @@ export function App() {
   const gamepadBrakeBarRef = useRef<HTMLDivElement | null>(null);
   const lastKerbRumbleTimeRef = useRef<number>(0);
 
+  // TRACK RUN Control Mode ('keyboard' | 'gamepad' | 'tilt', persisted in localStorage) + Gyroscope/Touch Pedal refs
+  const [trackControlMode, setTrackControlMode] = useState<TrackControlMode>(() =>
+    loadSavedControlMode()
+  );
+  const trackControlModeRef = useRef<TrackControlMode>(trackControlMode);
+  trackControlModeRef.current = trackControlMode;
+  const [controlPickerOpen, setControlPickerOpen] = useState<boolean>(false);
+  const [isPreRaceStaging, setIsPreRaceStaging] = useState<boolean>(false);
+  const controlPickerOpenRef = useRef<boolean>(false);
+  controlPickerOpenRef.current = controlPickerOpen;
+  const isPreRaceStagingRef = useRef<boolean>(false);
+  isPreRaceStagingRef.current = isPreRaceStaging;
+
+  const tiltInputRef = useRef<TiltRuntimeState>(createInitialTiltState());
+  const tiltSteerDotRef = useRef<HTMLDivElement | null>(null);
+  const [tiltPermission, setTiltPermission] = useState<TiltPermissionStatus>('idle');
+  const [tiltInverted, setTiltInverted] = useState<boolean>(
+    () => tiltInputRef.current.inverted
+  );
+  const [tiltToastMsg, setTiltToastMsg] = useState<string | null>(null);
+  const tiltToastTimerRef = useRef<number | null>(null);
+
+  const showTiltToast = useCallback((msg: string, durationMs = 2400) => {
+    setTiltToastMsg(msg);
+    if (tiltToastTimerRef.current !== null) {
+      window.clearTimeout(tiltToastTimerRef.current);
+    }
+    tiltToastTimerRef.current = window.setTimeout(() => {
+      tiltToastTimerRef.current = null;
+      setTiltToastMsg(null);
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (tiltToastTimerRef.current !== null) {
+        window.clearTimeout(tiltToastTimerRef.current);
+      }
+      detachTiltOrientationListener(tiltInputRef.current);
+    };
+  }, []);
+
   const handleGamepadConnectionChange = useCallback((connected: boolean) => {
     setGamepadConnected((prev) => (prev === connected ? prev : connected));
   }, []);
@@ -385,6 +445,26 @@ export function App() {
   };
   const activeTeamLiveryList: LiveryItem[] =
     liveriesByTeam[activeTeam.id] ?? [];
+
+  // Unified F1 car + driver performance profile shared 1:1 with AI cars (zero per-frame GC churn)
+  const activePlayerPerf = useMemo<CarPerformanceProfile>(() => {
+    const playerCarSpeed = clampRating0To10(
+      activeTeam.carSpeed,
+      getBuiltinTeamDefaultSpeed(activeTeam.id)
+    );
+    const { driver } = resolvePlayerActiveDriver(
+      activeTeam,
+      activeLivery,
+      activeTeamLiveryList
+    );
+    const playerDriverSkill = clampRating0To10(
+      driver?.driverSkill,
+      DEFAULT_DRIVER_SKILL
+    );
+    return getCarPerformance(playerCarSpeed, playerDriverSkill);
+  }, [activeTeam, activeLivery, activeTeamLiveryList]);
+  const playerPerfRef = useRef<CarPerformanceProfile>(activePlayerPerf);
+  playerPerfRef.current = activePlayerPerf;
 
   // Real-time mutable telemetry ref (read at 60fps by Three.js without React re-renders)
   const telemetryRef = useRef<TelemetryState>({
@@ -824,16 +904,58 @@ export function App() {
     setPresetTrigger((n) => n + 1);
   }, []);
 
+  const armTrackStartLights = useCallback(() => {
+    clearTrackStartTimers();
+    setTrackStartLightsLit(0);
+    trackSimRef.current.startPhase = 'countdown';
+    trackSimRef.current.startLightsLit = 0;
+    trackSimRef.current.lightsOutFired = false;
+    trackSimRef.current.reactionMs = null;
+
+    // Illuminate 5 physical gantry red lights every 0.8s with crisp FIA beeps
+    for (let i = 1; i <= 5; i++) {
+      const id = window.setTimeout(() => {
+        if (!trackRunActiveRef.current) return;
+        if (trackSimRef.current.startPhase !== 'countdown') return;
+        trackSimRef.current.startLightsLit = i;
+        setTrackStartLightsLit(i);
+        audioRef.current?.playStartLightBeep(false);
+      }, 450 + (i - 1) * 800);
+      trackStartTimersRef.current.push(id);
+    }
+
+    // Random FIA Lights Out delay (0.5s – 1.8s) after all 5 red lights are lit
+    const lightsOutDelay = 450 + 4 * 800 + 500 + Math.random() * 1300;
+    const goId = window.setTimeout(() => {
+      if (!trackRunActiveRef.current) return;
+      const now = performance.now();
+      trackSimRef.current.startLightsLit = 0;
+      trackSimRef.current.lightsOutFired = true;
+      trackSimRef.current.lightsOutTime = now;
+      setTrackStartLightsLit(0);
+      if (trackSimRef.current.startPhase === 'countdown') {
+        trackSimRef.current.startPhase = 'go';
+        trackSimRef.current.lapRunning = true;
+        trackSimRef.current.lapStartTime = now;
+        audioRef.current?.playStartLightBeep(true);
+      }
+    }, lightsOutDelay);
+    trackStartTimersRef.current.push(goId);
+  }, [clearTrackStartTimers]);
+
   const beginTrackStartSequence = useCallback(
     (
       targetTrackId: TrackId,
       targetSessionMode: TrackSessionMode = trackSessionModeRef.current,
       targetLaps: RaceLapTarget = raceTotalLapsRef.current,
-      targetGridSize: RaceGridSize = raceGridSizeRef.current
+      targetGridSize: RaceGridSize = raceGridSizeRef.current,
+      deferLightsCountdown: boolean = false
     ) => {
       clearTrackStartTimers();
       isHoldingRef.current = false;
       trackKeysRef.current = { left: false, right: false, brake: false };
+      tiltInputRef.current.throttle = 0;
+      tiltInputRef.current.brake = 0;
       const circuit = TRACK_CIRCUITS[targetTrackId];
       const n = circuit.samples.length;
       trackIdRef.current = targetTrackId;
@@ -970,37 +1092,111 @@ export function App() {
         raceTotalTimeMs: null,
       });
 
-      // Illuminate 5 physical gantry red lights every 0.8s with crisp FIA beeps
-      for (let i = 1; i <= 5; i++) {
-        const id = window.setTimeout(() => {
-          if (!trackRunActiveRef.current) return;
-          if (trackSimRef.current.startPhase !== 'countdown') return;
-          trackSimRef.current.startLightsLit = i;
-          setTrackStartLightsLit(i);
-          audioRef.current?.playStartLightBeep(false);
-        }, 450 + (i - 1) * 800);
-        trackStartTimersRef.current.push(id);
+      if (!deferLightsCountdown) {
+        armTrackStartLights();
       }
-
-      // Random FIA Lights Out delay (0.5s – 1.8s) after all 5 red lights are lit
-      const lightsOutDelay = 450 + 4 * 800 + 500 + Math.random() * 1300;
-      const goId = window.setTimeout(() => {
-        if (!trackRunActiveRef.current) return;
-        const now = performance.now();
-        trackSimRef.current.startLightsLit = 0;
-        trackSimRef.current.lightsOutFired = true;
-        trackSimRef.current.lightsOutTime = now;
-        setTrackStartLightsLit(0);
-        if (trackSimRef.current.startPhase === 'countdown') {
-          trackSimRef.current.startPhase = 'go';
-          trackSimRef.current.lapRunning = true;
-          trackSimRef.current.lapStartTime = now;
-          audioRef.current?.playStartLightBeep(true);
-        }
-      }, lightsOutDelay);
-      trackStartTimersRef.current.push(goId);
     },
-    [clearTrackStartTimers]
+    [clearTrackStartTimers, armTrackStartLights]
+  );
+
+  const handleTiltStatusChange = useCallback(
+    (status: TiltPermissionStatus) => {
+      setTiltPermission(status);
+      if (status === 'denied') {
+        showTiltToast('陀螺仪权限未开启：请在 Safari 地址栏/设置中允许动作与方向访问', 3600);
+      } else if (status === 'unsupported') {
+        showTiltToast('当前环境不支持陀螺仪（需 HTTPS 或手机浏览器），仍可使用屏幕踏板', 3400);
+      } else if (status === 'no_sensor') {
+        showTiltToast('未检测到陀螺仪传感器信号，请在手机横屏打开体验重力转向', 3200);
+      }
+    },
+    [showTiltToast]
+  );
+
+  // MUST run synchronously inside user click callback when selecting 'tilt'
+  const handleSelectControlMode = useCallback(
+    (nextMode: TrackControlMode) => {
+      trackControlModeRef.current = nextMode;
+      setTrackControlMode(nextMode);
+      saveControlMode(nextMode);
+      audioRef.current?.unlock();
+
+      if (nextMode === 'tilt') {
+        // Synchronous iOS Safari DeviceOrientationEvent.requestPermission() inside click event
+        void requestTiltPermissionFromUserGesture(
+          tiltInputRef.current,
+          handleTiltStatusChange
+        );
+      } else {
+        tiltInputRef.current.throttle = 0;
+        tiltInputRef.current.brake = 0;
+        tiltInputRef.current.targetSteer = 0;
+        tiltInputRef.current.steer = 0;
+      }
+    },
+    [handleTiltStatusChange]
+  );
+
+  const handleConfirmControlModal = useCallback(() => {
+    audioRef.current?.unlock();
+    const finalizeStart = () => {
+      controlPickerOpenRef.current = false;
+      setControlPickerOpen(false);
+      if (isPreRaceStagingRef.current) {
+        isPreRaceStagingRef.current = false;
+        setIsPreRaceStaging(false);
+        if (trackRunActiveRef.current) {
+          armTrackStartLights();
+        }
+      }
+    };
+
+    // If 'tilt' was pre-selected from localStorage on a fresh iOS Safari page load,
+    // synchronously request permission inside this confirm button's click event before starting lights!
+    if (
+      trackControlModeRef.current === 'tilt' &&
+      !tiltInputRef.current.listenerAttached
+    ) {
+      void requestTiltPermissionFromUserGesture(
+        tiltInputRef.current,
+        handleTiltStatusChange
+      ).finally(finalizeStart);
+      return;
+    }
+
+    finalizeStart();
+  }, [armTrackStartLights, handleTiltStatusChange]);
+
+  const handleOpenControlSwitcher = useCallback(() => {
+    isPreRaceStagingRef.current = false;
+    setIsPreRaceStaging(false);
+    controlPickerOpenRef.current = true;
+    setControlPickerOpen(true);
+  }, []);
+
+  const handleCalibrateTilt = useCallback(() => {
+    calibrateTiltCenter(tiltInputRef.current);
+    showTiltToast('✓ 方向盘中心已校准归零', 1600);
+  }, [showTiltToast]);
+
+  const handleToggleTiltInvert = useCallback(() => {
+    const nextInv = toggleTiltDirection(tiltInputRef.current);
+    setTiltInverted(nextInv);
+    showTiltToast(nextInv ? '⇄ 已切换为反向转向' : '⇄ 已恢复默认转向方向', 1600);
+  }, [showTiltToast]);
+
+  const handleSetTiltPedal = useCallback(
+    (pedal: 'throttle' | 'brake', active: boolean) => {
+      if (active) {
+        audioRef.current?.unlock();
+      }
+      if (pedal === 'throttle') {
+        tiltInputRef.current.throttle = active ? 1 : 0;
+      } else {
+        tiltInputRef.current.brake = active ? 1 : 0;
+      }
+    },
+    []
   );
 
   const handleStartTrackRun = useCallback(() => {
@@ -1021,11 +1217,16 @@ export function App() {
     trackCamModeRef.current = 'chase';
     setTrackCamMode('chase');
     setTrackRunActive(true);
+    isPreRaceStagingRef.current = true;
+    setIsPreRaceStaging(true);
+    controlPickerOpenRef.current = true;
+    setControlPickerOpen(true);
     beginTrackStartSequence(
       trackIdRef.current,
       trackSessionModeRef.current,
       raceTotalLapsRef.current,
-      raceGridSizeRef.current
+      raceGridSizeRef.current,
+      true
     );
   }, [clearLaunchTimers, beginTrackStartSequence]);
 
@@ -1041,7 +1242,8 @@ export function App() {
           nextTrackId,
           trackSessionModeRef.current,
           raceTotalLapsRef.current,
-          raceGridSizeRef.current
+          raceGridSizeRef.current,
+          isPreRaceStagingRef.current
         );
       }
     },
@@ -1059,7 +1261,8 @@ export function App() {
           trackIdRef.current,
           nextMode,
           raceTotalLapsRef.current,
-          raceGridSizeRef.current
+          raceGridSizeRef.current,
+          isPreRaceStagingRef.current
         );
       }
     },
@@ -1077,7 +1280,8 @@ export function App() {
           trackIdRef.current,
           'race',
           raceTotalLapsRef.current,
-          nextGridSize
+          nextGridSize,
+          isPreRaceStagingRef.current
         );
       }
     },
@@ -1095,7 +1299,8 @@ export function App() {
           trackIdRef.current,
           'race',
           nextLaps,
-          raceGridSizeRef.current
+          raceGridSizeRef.current,
+          isPreRaceStagingRef.current
         );
       }
     },
@@ -1105,19 +1310,32 @@ export function App() {
   const handleRestartTrackRun = useCallback(() => {
     if (!trackRunActiveRef.current) return;
     audioRef.current?.unlock();
+    isPreRaceStagingRef.current = false;
+    setIsPreRaceStaging(false);
+    controlPickerOpenRef.current = false;
+    setControlPickerOpen(false);
     beginTrackStartSequence(
       trackIdRef.current,
       trackSessionModeRef.current,
       raceTotalLapsRef.current,
-      raceGridSizeRef.current
+      raceGridSizeRef.current,
+      false
     );
   }, [beginTrackStartSequence]);
 
   const handleExitTrackRun = useCallback(() => {
     clearTrackStartTimers();
     trackRunActiveRef.current = false;
+    isPreRaceStagingRef.current = false;
+    setIsPreRaceStaging(false);
+    controlPickerOpenRef.current = false;
+    setControlPickerOpen(false);
     isHoldingRef.current = false;
     trackKeysRef.current = { left: false, right: false, brake: false };
+    tiltInputRef.current.throttle = 0;
+    tiltInputRef.current.brake = 0;
+    tiltInputRef.current.targetSteer = 0;
+    tiltInputRef.current.steer = 0;
     telemetryRef.current.speed = 0;
     telemetryRef.current.gear = 0;
     telemetryRef.current.drsOpen = 0;
@@ -1185,8 +1403,11 @@ export function App() {
         return;
       }
       // On track: manual DRS available >= 200 km/h in forward D gear while on-track
+      const activeMode = trackControlModeRef.current;
       const isBrakingOnTrack =
-        trackKeysRef.current.brake || gamepadInputRef.current.brake > 0.12;
+        trackKeysRef.current.brake ||
+        (activeMode === 'gamepad' && gamepadInputRef.current.brake > 0.12) ||
+        (activeMode === 'tilt' && tiltInputRef.current.brake > 0.12);
       const blockedOnTrack =
         trackSimRef.current.gearMode === 'R' ||
         trackSimRef.current.isOffTrack ||
@@ -1328,6 +1549,8 @@ export function App() {
     };
     const onBlur = () => {
       trackKeysRef.current = { left: false, right: false, brake: false };
+      tiltInputRef.current.throttle = 0;
+      tiltInputRef.current.brake = 0;
       handleRaceEnd();
     };
 
@@ -1373,22 +1596,48 @@ export function App() {
       const inTrackRun = trackRunActiveRef.current;
       const simTrack = trackSimRef.current;
       const gp = gamepadInputRef.current;
+      const tilt = tiltInputRef.current;
+      const activeCtrl = trackControlModeRef.current;
+      const stagingModalLock =
+        inTrackRun && isPreRaceStagingRef.current && controlPickerOpenRef.current;
+      const perf = playerPerfRef.current;
 
-      // Combine keyboard (Space / S / ArrowDown) with continuous Gamepad R2 / L2 triggers (max of both, 0..1)
+      // Unified input channels across Keyboard / Gamepad (R2/L2) / Tilt + Multi-Touch Pedals (0..1)
       const kbThrottle = isHoldingRef.current ? 1 : 0;
       const kbBrake = trackKeysRef.current.brake ? 1 : 0;
-      const rawThrottleAmount = inTrackRun
-        ? Math.max(kbThrottle, gp.throttle)
+      const externalThrottle =
+        activeCtrl === 'tilt'
+          ? tilt.throttle
+          : activeCtrl === 'gamepad'
+          ? gp.throttle
+          : 0;
+      const externalBrake =
+        activeCtrl === 'tilt'
+          ? tilt.brake
+          : activeCtrl === 'gamepad'
+          ? gp.brake
+          : 0;
+      const rawThrottleAmount = stagingModalLock
+        ? 0
+        : inTrackRun
+        ? Math.max(kbThrottle, externalThrottle)
         : studioRacing
         ? 1
         : 0;
-      const brakeAmount = inTrackRun ? Math.max(kbBrake, gp.brake) : 0;
+      const brakeAmount = stagingModalLock
+        ? 0
+        : inTrackRun
+        ? Math.max(kbBrake, externalBrake)
+        : 0;
       // Trail-braking overlap: progressive L2 braking smoothly attenuates drive torque so heavy braking wins cleanly
       const throttleAmount =
         inTrackRun && brakeAmount > 0
           ? rawThrottleAmount * Math.max(0, 1 - brakeAmount * 1.35)
           : rawThrottleAmount;
-      const brakeDecel = inTrackRun ? 235 * Math.pow(brakeAmount, 1.12) : 0;
+      const maxBrakeDecel = 216 + perf.carNorm * 11 + perf.skillNorm * 10;
+      const brakeDecel = inTrackRun
+        ? maxBrakeDecel * Math.pow(brakeAmount, 1.12)
+        : 0;
       const racing = inTrackRun ? throttleAmount > 0.015 : studioRacing;
       const backfireRacingActive = inTrackRun
         ? throttleAmount > 0.35
@@ -1507,11 +1756,11 @@ export function App() {
           tel.backfireFlash = Math.max(0, tel.backfireFlash - dt * 6.0);
         } else {
           const isFullThrottle =
-            !inTrackRun || (throttleAmount >= 0.985 && brakeAmount < 0.02);
+            !inTrackRun || (throttleAmount >= 0.95 && brakeAmount < 0.02);
           if (isFullThrottle) {
-            tel.throttle = Math.min(1, tel.throttle + dt * 5.0);
+            tel.throttle = Math.min(1, tel.throttle + dt * 14.0);
           } else {
-            tel.throttle += (throttleAmount - tel.throttle) * Math.min(1, dt * 9.0);
+            tel.throttle += (throttleAmount - tel.throttle) * Math.min(1, dt * 11.0);
           }
           const studioAutoDrs =
             !inTrackRun && tel.speed >= 200 && !drsStudioAutoSuppressedRef.current;
@@ -1519,16 +1768,26 @@ export function App() {
             (drsEnabledRef.current || studioAutoDrs) && tel.speed >= 200;
           const slipstreamBonus =
             inTrackRun && trackSessionModeRef.current === 'race' && simTrack.inSlipstream;
-          const fullMaxSpeed = (drsActive ? 335 : 300) + (slipstreamBonus ? 8 : 0);
+          const baseMaxSpeed = drsActive ? perf.drsMaxKmh : perf.nonDrsMaxKmh;
+          const fullMaxSpeed =
+            baseMaxSpeed + (slipstreamBonus ? perf.slipstreamBonusKmh : 0);
           const targetCruiseSpeed = isFullThrottle
             ? fullMaxSpeed
             : fullMaxSpeed * Math.pow(throttleAmount, 0.86);
 
-          // Authentic F1 acceleration curve: full throttle reaches 300/335 km/h identically;
+          // Shared getCarPerformance F1 acceleration, top speed & DRS curve (identical to AI for matching carSpeed/driverSkill);
           // partial R2 trigger smoothly modulates both acceleration rate and target cruising speed
-          if (!drsActive && !slipstreamBonus && tel.speed > 300 && isFullThrottle) {
-            // Aero drag smoothly bleeds speed back toward 300 km/h after closing DRS
-            tel.speed = Math.max(300, tel.speed - (tel.speed - 300) * dt * 1.45 - 4 * dt);
+          if (
+            !drsActive &&
+            !slipstreamBonus &&
+            tel.speed > perf.nonDrsMaxKmh &&
+            isFullThrottle
+          ) {
+            // Aero drag smoothly bleeds speed back toward team's non-DRS top speed after closing DRS
+            tel.speed = Math.max(
+              perf.nonDrsMaxKmh,
+              tel.speed - (tel.speed - perf.nonDrsMaxKmh) * dt * 1.45 - 4 * dt
+            );
           } else if (tel.speed > targetCruiseSpeed) {
             // Eased off R2 partially (e.g. 100% -> 45%): smooth aero/engine coasting toward targetCruiseSpeed
             const speedNorm = tel.speed / 336;
@@ -1539,18 +1798,20 @@ export function App() {
               tel.speed - fullCoastDecel * liftFactor * dt
             );
           } else {
-            let baseAccel: number;
-            if (tel.speed < 100) {
-              baseAccel = 44 - (tel.speed / 100) * 5;
-            } else if (tel.speed < 200) {
-              baseAccel = 39 - ((tel.speed - 100) / 100) * 4.5;
-            } else if (drsActive) {
-              const highRatio = Math.min(1, (tel.speed - 200) / 135);
-              baseAccel = 33 * Math.pow(1 - highRatio, 1.15) + 3.8;
-            } else {
-              const highRatio = Math.min(1, (tel.speed - 200) / 100);
-              baseAccel = 17.5 * Math.pow(1 - highRatio, 1.35);
-            }
+            const baseAccel = computeCarStraightAccel(perf, tel.speed, drsActive);
+            const playerCornerLoad =
+              inTrackRun && simTrack.moveDir === 1
+                ? Math.min(
+                    1,
+                    Math.max(0, (Math.abs(simTrack.steerInput) - 0.38) / 0.62)
+                  ) *
+                  Math.min(1, tel.speed / 145) *
+                  0.55
+                : 0;
+            const exitTractionMul = computeCornerExitTractionMul(
+              perf,
+              playerCornerLoad
+            );
             const effectiveScale = isFullThrottle ? tel.throttle : throttleAmount;
             const cruiseApproach = isFullThrottle
               ? 1
@@ -1561,9 +1822,10 @@ export function App() {
                     (targetCruiseSpeed - tel.speed) /
                       Math.max(12, targetCruiseSpeed * 0.16)
                   );
-            let accel = baseAccel * effectiveScale * cruiseApproach;
+            let accel =
+              baseAccel * exitTractionMul * effectiveScale * cruiseApproach;
             if (slipstreamBonus) {
-              accel *= 1.13;
+              accel *= perf.slipstreamAccelMul;
             }
             tel.speed = Math.min(targetCruiseSpeed, tel.speed + accel * dt);
           }
@@ -1585,7 +1847,8 @@ export function App() {
 
           const { gear, rpm } = computeGearAndRpm(tel.speed, true);
           tel.gear = gear;
-          const jitter = tel.speed > 328 ? Math.sin(now * 0.05) * 180 : 0;
+          const jitter =
+            tel.speed > perf.drsMaxKmh - 6 ? Math.sin(now * 0.05) * 180 : 0;
           const partialRpmTrim = isFullThrottle ? 0 : (1 - throttleAmount) * 650;
           tel.rpm = Math.max(4300, rpm - partialRpmTrim + jitter);
           tel.isRacing = true;
@@ -1697,8 +1960,16 @@ export function App() {
         const n = samples.length;
 
         const kbSteer = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
-        const usingAnalogSteer = kbSteer === 0 && Math.abs(gp.steer) > 0;
-        const targetSteer = kbSteer !== 0 ? kbSteer : gp.steer;
+        const externalAnalogSteer =
+          activeCtrl === 'tilt'
+            ? tilt.steer
+            : activeCtrl === 'gamepad'
+            ? gp.steer
+            : 0;
+        const usingAnalogSteer =
+          kbSteer === 0 &&
+          (activeCtrl === 'tilt' || Math.abs(externalAnalogSteer) > 0);
+        const targetSteer = kbSteer !== 0 ? kbSteer : externalAnalogSteer;
         const speedRatio = Math.min(1, tel.speed / 336);
 
         // Forza Horizon-inspired speed-dependent steering damping:
@@ -1730,12 +2001,13 @@ export function App() {
             highSpeedSteerCurve * trailBrakeGrip * Math.min(1, speedMs / 4.2);
 
           if (sim.moveDir === 1) {
-            // Realistic F1 mechanical + aerodynamic lateral grip limit (~2.55G at 80 km/h -> ~5.0G at 280+ km/h):
-            // Entering a tight hairpin too hot without braking naturally causes progressive front-end understeer (推头/外抛)
-            // and tyre cornering scrub instead of 240 km/h instant rotation, while keeping 0% drag on straights!
-            const aeroGripProgress = Math.min(1, Math.max(0, (tel.speed - 70) / 210));
-            const maxLatAccelMs2 =
-              (25.2 + 24.8 * Math.pow(aeroGripProgress, 1.12)) * trailBrakeGrip;
+            // Unified F1 mechanical + aerodynamic lateral grip ceiling from getCarPerformance(carSpeed, driverSkill):
+            // Clean apex driving holds 0% speed scrub, while clearly exceeding front-axle grip gently pushes wide & trims speed
+            const maxLatAccelMs2 = computeCarLateralGripMs2(
+              perf,
+              tel.speed,
+              trailBrakeGrip
+            );
             const gripMaxTurnRate = maxLatAccelMs2 / Math.max(4.5, speedMs);
 
             const absSteer = Math.abs(sim.steerInput);
@@ -1743,27 +2015,29 @@ export function App() {
             const effectiveTurnRate = Math.min(demandedTurnRate, gripMaxTurnRate);
             pose.heading += Math.sign(sim.steerInput) * effectiveTurnRate * dt;
 
-            // High-speed cornering understeer-overload drag (strictly 0 when |steerInput| <= 0.16 on straights,
-            // and 0 in clean at-limit cornering so the player's grip curve isn't double-penalised vs the AI)
-            if (absSteer > 0.16 && tel.speed > 72) {
+            // Gentle extreme-understeer scrub: strictly 0 during normal cornering (|steerInput| <= 0.65, speed <= 115,
+            // or demanded/grip <= 2.3), applying only a soft <=6.8 km/h/s trim when throwing heavy lock way past grip limit
+            if (absSteer > 0.65 && tel.speed > 115) {
               const understeerOverload = Math.max(
                 0,
-                demandedTurnRate / Math.max(0.1, gripMaxTurnRate) - 0.94
+                demandedTurnRate / Math.max(0.1, gripMaxTurnRate) - 2.3
               );
-              const steerBlend = Math.min(1, (absSteer - 0.16) / 0.45);
-              const cornerScrubDecel =
-                Math.min(1.6, understeerOverload) * 56.0 * steerBlend;
-              tel.speed = Math.max(72, tel.speed - cornerScrubDecel * dt);
+              if (understeerOverload > 0) {
+                const steerBlend = Math.min(1, (absSteer - 0.65) / 0.35);
+                const cornerScrubDecel =
+                  Math.min(0.8, understeerOverload) * 8.5 * steerBlend;
+                tel.speed = Math.max(115, tel.speed - cornerScrubDecel * dt);
 
-              // Subtle front-tyre scrub haptic tick on gamepad when pushing deep into understeer
-              if (
-                understeerOverload > 0.28 &&
-                tel.speed > 105 &&
-                now - lastKerbRumbleTimeRef.current > 165
-              ) {
-                lastKerbRumbleTimeRef.current = now;
-                const uMag = Math.min(1, understeerOverload * 0.7);
-                queueGamepadRumble(gp, 45, 0.03 * uMag, 0.12 * uMag);
+                // Subtle front-tyre scrub haptic tick on gamepad when genuinely overloading front tyres at high speed
+                if (
+                  understeerOverload > 0.22 &&
+                  tel.speed > 125 &&
+                  now - lastKerbRumbleTimeRef.current > 165
+                ) {
+                  lastKerbRumbleTimeRef.current = now;
+                  const uMag = Math.min(1, understeerOverload * 0.9);
+                  queueGamepadRumble(gp, 45, 0.03 * uMag, 0.12 * uMag);
+                }
               }
             }
           } else {
@@ -2340,6 +2614,8 @@ export function App() {
           gamepadInputRef={gamepadInputRef}
           gamepadThrottleBarRef={gamepadThrottleBarRef}
           gamepadBrakeBarRef={gamepadBrakeBarRef}
+          tiltInputRef={tiltInputRef}
+          tiltSteerDotRef={tiltSteerDotRef}
           onGamepadConnectionChange={handleGamepadConnectionChange}
           onGamepadToggleDrs={handleToggleDrs}
           onGamepadToggleGear={handleToggleTrackGearMode}
@@ -2366,9 +2642,22 @@ export function App() {
         photoMode={photoMode}
         launchState={launchState}
         trackRunHud={trackRunHud}
+        trackControlMode={trackControlMode}
+        controlPickerOpen={controlPickerOpen}
+        isPreRaceStaging={isPreRaceStaging}
+        tiltPermission={tiltPermission}
+        tiltInverted={tiltInverted}
+        tiltToastMsg={tiltToastMsg}
+        tiltSteerDotRef={tiltSteerDotRef}
         gamepadConnected={gamepadConnected}
         gamepadThrottleBarRef={gamepadThrottleBarRef}
         gamepadBrakeBarRef={gamepadBrakeBarRef}
+        onSelectControlMode={handleSelectControlMode}
+        onConfirmControlModal={handleConfirmControlModal}
+        onOpenControlSwitcher={handleOpenControlSwitcher}
+        onCalibrateTilt={handleCalibrateTilt}
+        onToggleTiltInvert={handleToggleTiltInvert}
+        onSetTiltPedal={handleSetTiltPedal}
         onStepTeam={handleStepTeam}
         onJumpToTeam={handleJumpToTeam}
         onEnterDetail={handleEnterDetail}

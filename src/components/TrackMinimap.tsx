@@ -39,7 +39,7 @@ export const TrackMinimap: React.FC<TrackMinimapProps> = ({
   return (
     <div
       className={`pointer-events-none flex flex-col items-center rounded-2xl border border-white/15 bg-[#070a0f]/75 ${
-        compact ? 'p-2 w-[142px] sm:w-[158px]' : 'p-2.5'
+        compact ? 'hud-ls-minimap-card p-2 w-[142px] sm:w-[158px]' : 'p-2.5'
       } backdrop-blur-xl shadow-2xl`}
     >
       <div className="mb-0.5 flex w-full items-center justify-between gap-1 px-0.5 font-tech text-[8.5px] tracking-[0.14em] text-white/60 uppercase">
@@ -51,7 +51,9 @@ export const TrackMinimap: React.FC<TrackMinimapProps> = ({
       <svg
         viewBox="0 0 100 100"
         className={`${
-          compact ? 'h-24 w-24 sm:h-[108px] sm:w-[108px]' : 'h-32 w-32 sm:h-36 sm:w-36'
+          compact
+            ? 'hud-ls-minimap-svg h-24 w-24 sm:h-[108px] sm:w-[108px]'
+            : 'h-32 w-32 sm:h-36 sm:w-36'
         } overflow-visible`}
       >
         {/* Outer soft glow stroke */}

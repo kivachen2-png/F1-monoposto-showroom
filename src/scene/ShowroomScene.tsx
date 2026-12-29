@@ -29,6 +29,10 @@ import {
   GamepadRuntimeState,
   pollGamepadInFrame,
 } from '../track/gamepadInput';
+import {
+  pollTiltInFrame,
+  TiltRuntimeState,
+} from '../track/tiltInput';
 import { TeamConfig, wrapTeamIndex } from '../data/teams';
 import {
   AiCarState,
@@ -72,6 +76,8 @@ interface ShowroomSceneProps {
   gamepadInputRef: React.MutableRefObject<GamepadRuntimeState>;
   gamepadThrottleBarRef: React.MutableRefObject<HTMLDivElement | null>;
   gamepadBrakeBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  tiltInputRef: React.MutableRefObject<TiltRuntimeState>;
+  tiltSteerDotRef: React.MutableRefObject<HTMLDivElement | null>;
   onGamepadConnectionChange: (connected: boolean) => void;
   onGamepadToggleDrs: () => void;
   onGamepadToggleGear: () => void;
@@ -103,14 +109,16 @@ const CanvasCaptureBridge: React.FC<{
 };
 
 /**
- * Polls `navigator.getGamepads()` directly inside R3F `useFrame` (zero per-frame React `setState`)
- * and mutates the HUD throttle/brake linear indicator bar widths via DOM refs.
+ * Polls `navigator.getGamepads()` and filters gyroscope `tiltInputRef` directly inside R3F `useFrame`
+ * (zero per-frame React `setState`), mutating HUD indicator DOM refs directly.
  */
 const TrackGamepadPoller: React.FC<{
   trackRunActive: boolean;
   gamepadInputRef: React.MutableRefObject<GamepadRuntimeState>;
   gamepadThrottleBarRef: React.MutableRefObject<HTMLDivElement | null>;
   gamepadBrakeBarRef: React.MutableRefObject<HTMLDivElement | null>;
+  tiltInputRef: React.MutableRefObject<TiltRuntimeState>;
+  tiltSteerDotRef: React.MutableRefObject<HTMLDivElement | null>;
   onConnectionChange: (connected: boolean) => void;
   onToggleDrs: () => void;
   onToggleGear: () => void;
@@ -120,6 +128,8 @@ const TrackGamepadPoller: React.FC<{
   gamepadInputRef,
   gamepadThrottleBarRef,
   gamepadBrakeBarRef,
+  tiltInputRef,
+  tiltSteerDotRef,
   onConnectionChange,
   onToggleDrs,
   onToggleGear,
@@ -136,12 +146,13 @@ const TrackGamepadPoller: React.FC<{
   callbacksRef.current.onRestart = onRestart;
   callbacksRef.current.onConnectionDetected = onConnectionChange;
 
-  useFrame(() => {
+  useFrame((_, rawDelta) => {
     pollGamepadInFrame(
       gamepadInputRef.current,
       trackRunActive,
       callbacksRef.current
     );
+    pollTiltInFrame(tiltInputRef.current, rawDelta);
 
     if (trackRunActive) {
       const throttleEl = gamepadThrottleBarRef.current;
@@ -151,6 +162,12 @@ const TrackGamepadPoller: React.FC<{
       const brakeEl = gamepadBrakeBarRef.current;
       if (brakeEl) {
         brakeEl.style.width = `${(gamepadInputRef.current.brake * 100).toFixed(1)}%`;
+      }
+      const tiltDotEl = tiltSteerDotRef.current;
+      if (tiltDotEl) {
+        // Note: +1 = left (-100%), -1 = right (+100%) on horizontal visual gauge
+        const offsetPx = (-tiltInputRef.current.steer * 18).toFixed(1);
+        tiltDotEl.style.transform = `translateX(${offsetPx}px)`;
       }
     }
   });
@@ -915,29 +932,6 @@ const CarouselStage: React.FC<{
   );
 };
 
-/**
- * Follower wrapper so WindTunnelFX & AeroWindTunnel move seamlessly with the car during Track Run.
- */
-const CarFollowerFX: React.FC<{
-  trackRunActive: boolean;
-  trackPoseRef: React.MutableRefObject<TrackCarPose>;
-  children: React.ReactNode;
-}> = ({ trackRunActive, trackPoseRef, children }) => {
-  const ref = useRef<THREE.Group>(null);
-  useFrame(() => {
-    if (!ref.current) return;
-    if (trackRunActive) {
-      const p = trackPoseRef.current;
-      ref.current.position.set(p.x, 0, p.z);
-      ref.current.rotation.set(0, p.heading, 0);
-    } else {
-      ref.current.position.set(0, 0, 0);
-      ref.current.rotation.set(0, 0, 0);
-    }
-  });
-  return <group ref={ref}>{children}</group>;
-};
-
 export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
   mode,
   teams,
@@ -965,6 +959,8 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
   gamepadInputRef,
   gamepadThrottleBarRef,
   gamepadBrakeBarRef,
+  tiltInputRef,
+  tiltSteerDotRef,
   onGamepadConnectionChange,
   onGamepadToggleDrs,
   onGamepadToggleGear,
@@ -992,6 +988,8 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
         gamepadInputRef={gamepadInputRef}
         gamepadThrottleBarRef={gamepadThrottleBarRef}
         gamepadBrakeBarRef={gamepadBrakeBarRef}
+        tiltInputRef={tiltInputRef}
+        tiltSteerDotRef={tiltSteerDotRef}
         onConnectionChange={onGamepadConnectionChange}
         onToggleDrs={onGamepadToggleDrs}
         onToggleGear={onGamepadToggleGear}
@@ -1088,18 +1086,20 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
         />
       </React.Suspense>
 
-      {/* CFD Aero Wind Tunnel & Speed Streaks (follow car around track during Track Run) */}
-      <CarFollowerFX trackRunActive={trackRunActive} trackPoseRef={trackPoseRef}>
-        <AeroWindTunnel
-          enabled={mode === 'detail' && windTunnelEnabled}
-          accentColor={activeTeam.accentHex}
-          telemetryRef={telemetryRef}
-        />
-        <WindTunnelFX
-          telemetryRef={telemetryRef}
-          accentColor={activeTeam.accentHex}
-        />
-      </CarFollowerFX>
+      {/* CFD Aero Wind Tunnel & Speed Streaks (Showroom / TRACK LAB only; hidden during Track Run) */}
+      {!trackRunActive && (
+        <>
+          <AeroWindTunnel
+            enabled={mode === 'detail' && windTunnelEnabled}
+            accentColor={activeTeam.accentHex}
+            telemetryRef={telemetryRef}
+          />
+          <WindTunnelFX
+            telemetryRef={telemetryRef}
+            accentColor={activeTeam.accentHex}
+          />
+        </>
+      )}
 
       {/* Dual-mode + Track Run Camera Rig */}
       <CameraRig

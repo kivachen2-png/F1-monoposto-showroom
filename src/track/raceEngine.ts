@@ -36,6 +36,177 @@ const CAR_HALF_WIDTH = 0.975;
 const CAR_FULL_LENGTH = CAR_HALF_LENGTH * 2;
 const BROADPHASE_DIST_SQ = 5.95 * 5.95;
 
+export interface CarPerformanceProfile {
+  carSpeed: number;
+  driverSkill: number;
+  carNorm: number;
+  skillNorm: number;
+  /** Non-DRS straight-line top speed (km/h): ~275.0 (0) .. 279.2 (1.5) .. 293.2 (6.5) .. 300.2 (9.0) .. 303.0 (10.0) */
+  nonDrsMaxKmh: number;
+  /** DRS straight-line top speed bonus (km/h): +26.0 (0) .. +26.8 (1.5) .. +29.3 (6.5) .. +30.5 (9.0) .. +31.0 (10.0) */
+  drsBoostKmh: number;
+  /** Straight-line top speed with DRS open (km/h): ~301.0 (0) .. 306.0 (1.5) .. 322.5 (6.5) .. 330.7 (9.0) .. 334.0 (10.0) */
+  drsMaxKmh: number;
+  /** Additional top-speed tow bonus in slipstream (km/h) */
+  slipstreamBonusKmh: number;
+  /** Longitudinal acceleration multiplier while in slipstream tow */
+  slipstreamAccelMul: number;
+  /** Bracket acceleration multipliers for 0-100, 100-200, and 200+ km/h */
+  accel0To100Scale: number;
+  accel100To200Scale: number;
+  accel200PlusScale: number;
+  /** Corner-exit traction efficiency (0.89 .. 1.00) under combined lateral tyre load */
+  exitTraction: number;
+  /** Unified lateral G multiplier (0.815 .. 1.000) shared by Player & AI cornering grip */
+  gripGScale: number;
+  /** Base mechanical lateral grip limit at <=65 km/h (m/s^2) */
+  baseLatGripMs2: number;
+  /** High-speed aerodynamic downforce lateral grip addition at 270+ km/h (m/s^2) */
+  aeroLatGripMs2: number;
+  /** Curvature apex speed coefficient (3.41 * sqrt(gripGScale)) calibrated to real-F1 Shanghai 1:30..1:40 */
+  cornerApexCoeff: number;
+  /** Heavy carbon-ceramic braking deceleration ceiling (m/s^2) */
+  brakingDecelMs2: number;
+}
+
+/**
+ * Single source of truth for F1 car + driver performance shared 1:1 by Player and AI:
+ * - `10.0 / 10.0`: ~303.0 / 334.0 km/h (DRS), 0-100 ~2.50s, 0-200 ~5.02s, Shanghai ~1:31.4
+ * - `9.0 / 9.0` (McLaren): ~300.2 / 330.7 km/h (DRS), 0-100 ~2.56s, 0-200 ~5.13s, Shanghai ~1:32.2
+ * - `6.5 ~ 8.0` (Midfield/Contender): ~293.2..297.4 / 322.5..327.4 km/h, Shanghai ~1:33.1..1:34.5
+ * - `1.5 ~ 3.0` (Tractor/Backmarker): ~279.2..283.4 / 306.0..310.9 km/h, Shanghai ~1:37.9..1:39.5
+ */
+export function getCarPerformance(
+  carSpeed: number,
+  driverSkill: number,
+  paceJitter = 0,
+  out?: CarPerformanceProfile
+): CarPerformanceProfile {
+  const safeCar = clampRating0To10(carSpeed, DEFAULT_CAR_SPEED);
+  const safeSkill = clampRating0To10(driverSkill, DEFAULT_DRIVER_SKILL);
+  const carNorm = safeCar * 0.1;
+  const skillNorm = safeSkill * 0.1;
+  const jitterMul = 1 + paceJitter;
+
+  const nonDrsMaxKmh = (275.0 + carNorm * 28.0) * jitterMul;
+  const drsBoostKmh = (26.0 + carNorm * 5.0) * jitterMul;
+  const drsMaxKmh = nonDrsMaxKmh + drsBoostKmh;
+  const slipstreamBonusKmh = 6.0 + skillNorm * 2.5;
+  const slipstreamAccelMul = 1.07 + skillNorm * 0.04;
+
+  const accel0To100Scale =
+    (0.835 + carNorm * 0.165) * (0.945 + skillNorm * 0.055);
+  const accel100To200Scale =
+    (0.82 + carNorm * 0.18) * (0.96 + skillNorm * 0.04);
+  const accel200PlusScale =
+    (0.79 + carNorm * 0.21) * (0.975 + skillNorm * 0.025);
+
+  const exitTraction = 0.89 + carNorm * 0.055 + skillNorm * 0.055;
+  const gripGScale = 0.815 + carNorm * 0.125 + skillNorm * 0.06;
+  const baseLatGripMs2 = 27.6 * gripGScale;
+  const aeroLatGripMs2 = 26.4 * gripGScale;
+  const cornerApexCoeff = 3.41 * Math.sqrt(gripGScale);
+  const brakingDecelMs2 = 24.0 + carNorm * 2.5 + skillNorm * 3.0;
+
+  if (out) {
+    out.carSpeed = safeCar;
+    out.driverSkill = safeSkill;
+    out.carNorm = carNorm;
+    out.skillNorm = skillNorm;
+    out.nonDrsMaxKmh = nonDrsMaxKmh;
+    out.drsBoostKmh = drsBoostKmh;
+    out.drsMaxKmh = drsMaxKmh;
+    out.slipstreamBonusKmh = slipstreamBonusKmh;
+    out.slipstreamAccelMul = slipstreamAccelMul;
+    out.accel0To100Scale = accel0To100Scale;
+    out.accel100To200Scale = accel100To200Scale;
+    out.accel200PlusScale = accel200PlusScale;
+    out.exitTraction = exitTraction;
+    out.gripGScale = gripGScale;
+    out.baseLatGripMs2 = baseLatGripMs2;
+    out.aeroLatGripMs2 = aeroLatGripMs2;
+    out.cornerApexCoeff = cornerApexCoeff;
+    out.brakingDecelMs2 = brakingDecelMs2;
+    return out;
+  }
+
+  return {
+    carSpeed: safeCar,
+    driverSkill: safeSkill,
+    carNorm,
+    skillNorm,
+    nonDrsMaxKmh,
+    drsBoostKmh,
+    drsMaxKmh,
+    slipstreamBonusKmh,
+    slipstreamAccelMul,
+    accel0To100Scale,
+    accel100To200Scale,
+    accel200PlusScale,
+    exitTraction,
+    gripGScale,
+    baseLatGripMs2,
+    aeroLatGripMs2,
+    cornerApexCoeff,
+    brakingDecelMs2,
+  };
+}
+
+/**
+ * Shared straight-line longitudinal acceleration (km/h/s) across 0-100, 100-200, and 200+ km/h (with/without DRS).
+ */
+export function computeCarStraightAccel(
+  perf: CarPerformanceProfile,
+  speedKmh: number,
+  drsActive: boolean
+): number {
+  if (speedKmh < 100) {
+    return (42.2 - (speedKmh / 100) * 3.2) * perf.accel0To100Scale;
+  }
+  if (speedKmh < 200) {
+    return (41.4 - ((speedKmh - 100) / 100) * 3.2) * perf.accel100To200Scale;
+  }
+  if (drsActive) {
+    const highRatio = Math.min(
+      1,
+      (speedKmh - 200) / Math.max(50, perf.drsMaxKmh - 200)
+    );
+    return (31.0 - highRatio * 16.5) * perf.accel200PlusScale;
+  }
+  const highRatio = Math.min(
+    1,
+    (speedKmh - 200) / Math.max(40, perf.nonDrsMaxKmh - 200)
+  );
+  return (23.5 - highRatio * 12.5) * perf.accel200PlusScale;
+}
+
+/**
+ * Shared speed-dependent mechanical + aerodynamic lateral grip ceiling (m/s^2).
+ */
+export function computeCarLateralGripMs2(
+  perf: CarPerformanceProfile,
+  speedKmh: number,
+  trailBrakeMul = 1
+): number {
+  const aeroGripProgress = Math.min(1, Math.max(0, (speedKmh - 65) / 205));
+  return (
+    (perf.baseLatGripMs2 +
+      perf.aeroLatGripMs2 * Math.pow(aeroGripProgress, 1.08)) *
+    trailBrakeMul
+  );
+}
+
+/**
+ * Shared combined-grip corner-exit traction multiplier under normalized lateral tyre load (0..1).
+ */
+export function computeCornerExitTractionMul(
+  perf: CarPerformanceProfile,
+  lateralLoadNorm: number
+): number {
+  const clampedLoad = Math.min(1, Math.max(0, lateralLoadNorm));
+  return 1 - clampedLoad * (1.06 - perf.exitTraction * 0.95);
+}
+
 export interface RandomizedGridResult {
   playerGridSlot: number;
   playerDriverShortCode: string;
@@ -274,14 +445,12 @@ export function createRandomizedRaceGrid(
       ? deriveDriverShortCode(chosenDriver.name, chosenDriver.shortCode)
       : team.code;
 
-    const carNorm = carSpeed * 0.1;
     const skillNorm = driverSkill * 0.1;
     // Subtle race-day micro-form variance (±0.35%) so equal-rated cars still battle organically
     const paceJitter = (Math.random() - 0.5) * 0.007;
-    // Calibrated real-F1 Shanghai 1:31..1:40 pace scaling:
-    // carSpeed 0..10 -> basePace 0.905..0.985; driverSkill 0..10 -> cornerSkill 0.94..1.00
-    const basePace = 0.905 + carNorm * 0.08 + paceJitter;
-    const cornerSkill = 0.94 + skillNorm * 0.06;
+    const initPerf = getCarPerformance(carSpeed, driverSkill, paceJitter);
+    const basePace = initPerf.nonDrsMaxKmh / 303.0;
+    const cornerSkill = Math.sqrt(initPerf.gripGScale);
     // Higher-skill drivers react sharper to FIA Lights Out (~85..150ms at 10 vs ~225..345ms at 0)
     const launchDelayMs =
       225 - skillNorm * 140 + Math.random() * (120 - skillNorm * 55);
@@ -425,6 +594,10 @@ interface SolverBody {
 const scratchNearby: NearbyCarSlot[] = [];
 const scratchBodies: SolverBody[] = [];
 const scratchHandledPairs = new Set<number>();
+const scratchAiPerf: CarPerformanceProfile = getCarPerformance(
+  DEFAULT_CAR_SPEED,
+  DEFAULT_DRIVER_SKILL
+);
 
 function normalizeAngleRad(a: number): number {
   let r = a;
@@ -493,10 +666,13 @@ export function stepAiCarsAndCollisions(params: {
       continue;
     }
 
-    const carSpeed = clampRating0To10(ai.carSpeed, DEFAULT_CAR_SPEED);
-    const driverSkill = clampRating0To10(ai.driverSkill, DEFAULT_DRIVER_SKILL);
-    const carNorm = carSpeed * 0.1; // 0..1
-    const skillNorm = driverSkill * 0.1; // 0..1
+    const perf = getCarPerformance(
+      ai.carSpeed,
+      ai.driverSkill,
+      ai.paceJitter,
+      scratchAiPerf
+    );
+    const skillNorm = perf.skillNorm; // 0..1
 
     const elapsedLaunchSec = Math.max(0, (now - lightsOutTime - ai.launchDelayMs) / 1000);
     const elapsedRaceSec = Math.max(0, (now - lightsOutTime) / 1000);
@@ -536,10 +712,6 @@ export function stepAiCarsAndCollisions(params: {
       recordNearby(other.x, other.z, other.speed);
     }
 
-    // Hardware straight speed ratio (keeps non-DRS ~300 & DRS ~335 excitement intact):
-    // carSpeed 0 -> ~90.5% player top speed, 5 -> ~94.5%, 10 -> ~98.5%
-    const hwSpeedRatio = Math.max(0.895, 0.905 + carNorm * 0.08 + ai.paceJitter);
-
     // Local curvature (1/R in m^-1) across ~14m..28m ahead to detect straightaways vs cornering load
     const nearStep1 = Math.max(2, Math.round(14 / avgSegLen));
     const nearStep2 = Math.max(4, Math.round(28 / avgSegLen));
@@ -550,17 +722,12 @@ export function stepAiCarsAndCollisions(params: {
     );
     const kappaNear = nearCurvMax / curvArcLen;
 
-    // Real-F1 mechanical + aerodynamic downforce corner speed curve (v_apex = C * kappa^-0.618):
-    // - Tight hairpins (R ~26m, kappa ~0.038): ~83..93 km/h
-    // - Snail / medium corners (R ~42..60m, kappa ~0.017..0.024): ~117..142 km/h
-    // - High-speed sweepers (R ~100..160m, kappa ~0.006..0.010): ~190..226 km/h
-    const carCornerScale = 0.94 + carNorm * 0.06; // 0.94 .. 1.00
-    const driverCornerScale = 0.94 + skillNorm * 0.06; // 0.94 .. 1.00
-    const cornerApexCoeff = 3.39 * carCornerScale * driverCornerScale;
+    // Unified mechanical + aerodynamic corner speed curve from getCarPerformance (v_apex = cornerApexCoeff * kappa^-0.618)
+    // calibrated to real-F1 Shanghai benchmarks (10/10 ~1:31.4, 6.5..8 ~1:33..1:35, 1.5..3 ~1:38..1:39.5)
+    const cornerApexCoeff = perf.cornerApexCoeff;
     const cornerAeroExp = 0.618;
+    const planBrakeMs2 = perf.brakingDecelMs2;
 
-    // Heavy F1 braking deceleration (25.0..31.5 m/s^2 -> AI stays flat-out until ~150m/115m brake boards, then brakes hard!)
-    const planBrakeMs2 = 25.0 + skillNorm * 6.5;
     const brakeLookaheadSamples = Math.max(30, Math.ceil(220 / avgSegLen));
     let cornerSpeedCap = 420;
     for (let k = 0; k <= brakeLookaheadSamples; k += 1) {
@@ -577,14 +744,13 @@ export function stepAiCarsAndCollisions(params: {
       }
     }
 
-    // AI DRS deployment on straights/flat-out kinks when >= 192 km/h and not entering a heavy braking zone
-    const prelimNonDrsTop = 301 * hwSpeedRatio;
+    // AI DRS deployment strictly on genuine long straights when >= 205 km/h and clear of upcoming braking zones
     const aiDrsActive =
       !ai.finished &&
       !inLaunchPhase &&
-      ai.speed >= 192 &&
-      kappaNear < 0.0075 &&
-      cornerSpeedCap >= prelimNonDrsTop - 12;
+      ai.speed >= 205 &&
+      kappaNear < 0.0055 &&
+      cornerSpeedCap >= perf.nonDrsMaxKmh + 8;
 
     // Detect AI slipstream draft behind any car 5m..34m ahead within 2.55m lateral cone
     let aiInSlipstream = false;
@@ -602,10 +768,11 @@ export function stepAiCarsAndCollisions(params: {
       }
     }
 
-    const slipstreamTopBonus = aiInSlipstream ? 6.0 + skillNorm * 4.5 : 0;
+    const slipstreamTopBonus = aiInSlipstream ? perf.slipstreamBonusKmh : 0;
+    const finishCooldownRatio = perf.nonDrsMaxKmh / 303.0;
     const straightSpeed = ai.finished
-      ? 210 * hwSpeedRatio
-      : (aiDrsActive ? 335 : 301) * hwSpeedRatio + slipstreamTopBonus;
+      ? 210 * finishCooldownRatio
+      : (aiDrsActive ? perf.drsMaxKmh : perf.nonDrsMaxKmh) + slipstreamTopBonus;
 
     let targetSpeed = Math.min(straightSpeed, cornerSpeedCap);
 
@@ -868,29 +1035,24 @@ export function stepAiCarsAndCollisions(params: {
       }
     }
 
-    // Power-unit acceleration & corner-exit traction (`carSpeed` + `driverSkill`, full-throttle exit punch)
+    // Unified power-unit acceleration, aero drag decay & combined-grip corner-exit traction via getCarPerformance
     if (ai.speed < targetSpeed) {
       const launchScale = inLaunchPhase
         ? (0.58 + 0.42 * (elapsedLaunchSec / 2.35)) * (0.93 + skillNorm * 0.1)
         : 1.0;
-      const carAccelScale = 0.875 + carNorm * 0.11; // 0.875 .. 0.985
-      const driverTractionScale = 0.915 + skillNorm * 0.08; // 0.915 .. 0.995
-      // Low-skill drivers hesitate slightly getting back on full throttle while still loaded in a tight corner
-      const cornerExitHesitation =
-        kappaNear > 0.016 ? 1 - (1 - skillNorm) * 0.085 : 1.0;
-      const slipstreamAccelBoost = aiInSlipstream ? 1.08 + skillNorm * 0.05 : 1.0;
-      const totalAccelScale =
-        carAccelScale *
-        driverTractionScale *
-        cornerExitHesitation *
-        slipstreamAccelBoost;
-
+      const cornerLoadRatio = Math.min(
+        1,
+        Math.max(0, (kappaNear - 0.006) / 0.026)
+      );
+      const cornerExitTraction = computeCornerExitTractionMul(
+        perf,
+        cornerLoadRatio
+      );
+      const slipstreamAccelBoost = aiInSlipstream ? perf.slipstreamAccelMul : 1.0;
       const baseAccel =
-        ai.speed < 100
-          ? 43.0 * totalAccelScale
-          : ai.speed < 200
-          ? 37.5 * totalAccelScale
-          : (aiDrsActive ? 29.5 : 18.8) * totalAccelScale;
+        computeCarStraightAccel(perf, ai.speed, aiDrsActive) *
+        cornerExitTraction *
+        slipstreamAccelBoost;
 
       ai.speed = Math.min(targetSpeed, ai.speed + baseAccel * launchScale * dt);
     } else {

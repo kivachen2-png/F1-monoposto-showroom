@@ -43,6 +43,186 @@
   }
 }
 
+:root {
+  --hud-pad-top: max(0.875rem, env(safe-area-inset-top, 0px));
+  --hud-pad-right: max(0.875rem, env(safe-area-inset-right, 0px));
+  --hud-pad-bottom: max(0.875rem, env(safe-area-inset-bottom, 0px));
+  --hud-pad-left: max(0.875rem, env(safe-area-inset-left, 0px));
+}
+
+@media (min-width: 640px) and (min-height: 501px) {
+  :root {
+    --hud-pad-top: max(1.25rem, env(safe-area-inset-top, 0px));
+    --hud-pad-right: max(1.25rem, env(safe-area-inset-right, 0px));
+    --hud-pad-bottom: max(1.25rem, env(safe-area-inset-bottom, 0px));
+    --hud-pad-left: max(1.25rem, env(safe-area-inset-left, 0px));
+  }
+}
+
+/* Mobile landscape short-screen adaptation (iPhone / Android landscape <= 500px height) */
+@media (max-height: 500px) {
+  :root {
+    --hud-pad-top: max(0.45rem, env(safe-area-inset-top, 0px));
+    --hud-pad-right: max(0.75rem, calc(env(safe-area-inset-right, 0px) + 0.3rem));
+    --hud-pad-bottom: max(0.45rem, calc(env(safe-area-inset-bottom, 0px) + 0.15rem));
+    --hud-pad-left: max(0.75rem, calc(env(safe-area-inset-left, 0px) + 0.3rem));
+  }
+}
+
+/* Strict iOS Safari multi-touch pedal & button guard: prevents double-tap zoom, callout & text selection */
+.touch-control-surface {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Compact overrides for short mobile landscape screens (@media (max-height: 500px)) */
+@media (max-height: 500px) {
+  .hud-ls-top-btn {
+    height: 1.8rem !important;
+    padding-left: 0.625rem !important;
+    padding-right: 0.625rem !important;
+    font-size: 10.5px !important;
+  }
+
+  .hud-ls-pill-group {
+    padding: 2px !important;
+  }
+
+  .hud-ls-pill-btn {
+    padding: 2px 0.55rem !important;
+    font-size: 10px !important;
+  }
+
+  .hud-ls-lap-card {
+    padding: 0.22rem 0.65rem !important;
+    gap: 0.5rem !important;
+    border-radius: 0.85rem !important;
+  }
+
+  .hud-ls-lap-card .font-mono {
+    font-size: 0.75rem !important;
+  }
+
+  .hud-ls-minimap-card {
+    width: 96px !important;
+    padding: 0.35rem !important;
+    border-radius: 0.85rem !important;
+  }
+
+  .hud-ls-minimap-svg {
+    width: 66px !important;
+    height: 66px !important;
+  }
+
+  .hud-ls-bottom-right-cluster {
+    flex-direction: row !important;
+    align-items: flex-end !important;
+    gap: 0.6rem !important;
+  }
+
+  .hud-ls-bottom-right-cluster .hud-ls-minimap-wrap {
+    margin-bottom: 0 !important;
+  }
+
+  .hud-ls-gear-btn {
+    width: 132px !important;
+    padding: 0.22rem !important;
+    margin-bottom: 0.28rem !important;
+  }
+
+  .hud-ls-gear-btn .hud-ls-gear-main {
+    padding: 0.2rem 0.45rem !important;
+  }
+
+  .hud-ls-gear-btn .hud-ls-gear-rev {
+    width: 44px !important;
+    padding: 0.2rem 0.35rem !important;
+  }
+
+  .hud-ls-gear-btn .hud-ls-gear-letter {
+    font-size: 1.05rem !important;
+  }
+
+  .hud-ls-speed-digits {
+    font-size: 2.35rem !important;
+    line-height: 0.95 !important;
+  }
+
+  .hud-ls-rpm-row {
+    margin-top: 0.15rem !important;
+    font-size: 8.5px !important;
+    letter-spacing: 0.16em !important;
+  }
+
+  .hud-ls-rpm-leds {
+    margin-top: 0.25rem !important;
+    gap: 2.5px !important;
+  }
+
+  .hud-ls-rpm-leds > span {
+    height: 4px !important;
+    width: 7px !important;
+  }
+
+  .hud-ls-standings-wrap {
+    top: calc(var(--hud-pad-top) + 3.1rem) !important;
+    bottom: calc(var(--hud-pad-bottom) + 0.25rem) !important;
+    align-items: flex-start !important;
+  }
+
+  .hud-ls-standings-wrap.hud-ls-standings-with-pedal {
+    bottom: calc(var(--hud-pad-bottom) + 7.2rem) !important;
+  }
+
+  .hud-ls-standings-card {
+    width: 108px !important;
+    max-height: 100% !important;
+    padding: 0.3rem 0.38rem !important;
+    border-radius: 0.85rem !important;
+  }
+
+  .hud-ls-standings-row {
+    height: 15px !important;
+    font-size: 9px !important;
+    padding-left: 0.25rem !important;
+    padding-right: 0.25rem !important;
+  }
+
+  .hud-ls-pedal {
+    width: 118px !important;
+    height: 80px !important;
+    border-radius: 1.1rem !important;
+  }
+
+  .hud-ls-pedal-actions {
+    margin-bottom: 0.32rem !important;
+  }
+
+  .hud-ls-touch-chip {
+    height: 1.65rem !important;
+    padding-left: 0.55rem !important;
+    padding-right: 0.55rem !important;
+    font-size: 10px !important;
+  }
+
+  .hud-ls-tilt-minimap {
+    bottom: calc(var(--hud-pad-bottom) + 6.95rem) !important;
+  }
+
+  .hud-ls-center-banner {
+    bottom: calc(var(--hud-pad-bottom) + 5.2rem) !important;
+  }
+
+  .hud-ls-modal-card {
+    padding: 0.9rem 1.1rem !important;
+    max-height: calc(100dvh - 1rem) !important;
+    overflow-y: auto !important;
+  }
+}
+
 .animate-pulse-glow {
   animation: pulse-glow 1.8s ease-in-out infinite;
 }

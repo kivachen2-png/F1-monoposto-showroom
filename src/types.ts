@@ -87,6 +87,7 @@ export type TrackStartPhase = 'countdown' | 'go' | 'jump_start';
 
 export type TrackGearMode = 'D' | 'R';
 export type TrackSessionMode = 'practice' | 'race';
+export type TrackControlMode = 'keyboard' | 'gamepad' | 'tilt';
 export type RaceLapTarget = 1 | 3 | 5;
 export type RaceGridSize = 12 | 24;
 
