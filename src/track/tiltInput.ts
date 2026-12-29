@@ -16,10 +16,10 @@ export type TiltPermissionStatus =
 const STORAGE_KEY_CONTROL_MODE = 'monoposto26_track_control_mode';
 const STORAGE_KEY_TILT_INVERTED = 'monoposto26_tilt_inverted';
 
-/** ~2.5° center deadzone so holding the phone steady on straights never drifts */
-export const TILT_DEADZONE_DEG = 2.5;
-/** ±30° full steering lock (within Monoposto ±28°~32° ergonomic wrist range) */
-export const TILT_MAX_ANGLE_DEG = 30.0;
+/** ~2.2° center deadzone so holding the phone steady on straights never drifts */
+export const TILT_DEADZONE_DEG = 2.2;
+/** ±23° full steering lock (snappy ergonomic wrist range without exaggerating phone twist) */
+export const TILT_MAX_ANGLE_DEG = 23.0;
 const TILT_CURVE_EXP = 1.16;
 const TILT_LOWPASS_RATE = 16.5;
 
@@ -147,7 +147,7 @@ function computeLandscapeWheelDeg(beta: number, gamma: number): number {
 
 /**
  * Maps calibrated tilt degrees to Monoposto steering range `[-1..+1]`
- * (+1 = full left lock, -1 = full right lock) with 2.5° deadzone and ±30° full lock.
+ * (+1 = full left lock, -1 = full right lock) with 2.2° deadzone and ±23° full lock.
  */
 export function mapTiltDegToSteer(
   rawAxisDeg: number,

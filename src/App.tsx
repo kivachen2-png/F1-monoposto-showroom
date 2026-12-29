@@ -1981,8 +1981,16 @@ export function App() {
             ? 16.5
             : 17.8 - 8.6 * Math.pow(speedRatio, 1.15)
           : 18;
+        // Low-to-medium speed hairpin rotation authority boost (< 160 km/h):
+        // Delivers +32% sharper yaw rate / smaller turning radius in tight hairpins (e.g. Shanghai T1–T3, T6, T14)
+        // while smoothly tapering back to 1.00x by 210 km/h so 220+ km/h straights retain identical rock-steady damping.
+        const hairpinFadeT = Math.min(1, Math.max(0, (tel.speed - 115) / 95));
+        const hairpinSmooth = hairpinFadeT * hairpinFadeT * (3 - 2 * hairpinFadeT);
+        const lowSpeedTurnBoost = 1 + 0.32 * (1 - hairpinSmooth);
+
         sim.steerInput += (targetSteer - sim.steerInput) * Math.min(1, dt * steerFilterRate);
-        pose.steerAngleDeg = sim.steerInput * 25;
+        pose.steerAngleDeg =
+          sim.steerInput * (25 * (1 + (lowSpeedTurnBoost - 1) * 0.75));
 
         // Speed-adaptive Pure Pursuit lookahead point (26m..50m ahead on centerline) — directional assist only, never overrides player speed
         const avgSegLen = Math.max(1, activeCircuit.totalLength / n);
@@ -1998,17 +2006,22 @@ export function App() {
             ? 3.45 - 2.28 * Math.pow(speedRatio, 1.18)
             : 3.45 - 2.15 * Math.pow(speedRatio, 1.25);
           const rawTurnRate =
-            highSpeedSteerCurve * trailBrakeGrip * Math.min(1, speedMs / 4.2);
+            highSpeedSteerCurve *
+            lowSpeedTurnBoost *
+            trailBrakeGrip *
+            Math.min(1, speedMs / 4.0);
 
           if (sim.moveDir === 1) {
-            // Unified F1 mechanical + aerodynamic lateral grip ceiling from getCarPerformance(carSpeed, driverSkill):
-            // Clean apex driving holds 0% speed scrub, while clearly exceeding front-axle grip gently pushes wide & trims speed
+            // Unified F1 mechanical + aerodynamic lateral grip ceiling from getCarPerformance(carSpeed, driverSkill),
+            // augmented by lowSpeedTurnBoost (+32% at <=115 km/h, +26% at 140 km/h, 0% at >=210 km/h) so slowing down
+            // for tight 1st/2nd/3rd-gear hairpins lets the nose bite sharply into the apex.
             const maxLatAccelMs2 = computeCarLateralGripMs2(
               perf,
               tel.speed,
               trailBrakeGrip
             );
-            const gripMaxTurnRate = maxLatAccelMs2 / Math.max(4.5, speedMs);
+            const gripMaxTurnRate =
+              (maxLatAccelMs2 * lowSpeedTurnBoost) / Math.max(4.2, speedMs);
 
             const absSteer = Math.abs(sim.steerInput);
             const demandedTurnRate = absSteer * rawTurnRate;

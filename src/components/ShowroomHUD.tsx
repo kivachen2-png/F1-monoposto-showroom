@@ -1335,12 +1335,14 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
 
             {/* 3. Bottom-Center: Compact F1 Steering-Wheel Digital Speedometer + Gear + RPM LEDs */}
             <div
-              className="fixed left-1/2 -translate-x-1/2 flex flex-col items-center text-center"
+              className={`fixed left-1/2 -translate-x-1/2 flex flex-col items-center text-center ${
+                trackRunHud.camMode === 'tcam' ? 'hud-tcam-center-telemetry' : ''
+              }`}
               style={{
                 bottom: 'var(--hud-pad-bottom)',
               }}
             >
-              <div className="mb-0.5 flex items-center gap-1.5">
+              <div className="hud-tcam-meta-row mb-0.5 flex items-center gap-1.5">
                 <span
                   className={`rounded px-1.5 py-0.5 font-tech text-[9.5px] font-bold tracking-[0.14em] border ${
                     telemetry.drsEnabled
@@ -1530,7 +1532,9 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
         {/* ==================== KEYBOARD / GAMEPAD BOTTOM RIGHT: MINIMAP + D/R GEAR + SPEEDOMETER (SAFE-AREA & SHORT-LANDSCAPE ADAPTED) ==================== */}
         {!isTiltMode && (
           <div
-            className="hud-ls-bottom-right-cluster fixed flex flex-col items-end text-right"
+            className={`hud-ls-bottom-right-cluster fixed flex flex-col items-end text-right ${
+              trackRunHud.camMode === 'tcam' ? 'hud-tcam-right-telemetry' : ''
+            }`}
             style={{
               right: 'var(--hud-pad-right)',
               bottom: 'var(--hud-pad-bottom)',
@@ -2308,7 +2312,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
         {/* Top-center / Right-adjacent Team Capsule (Clickable in Detail Mode to edit current team dossier & drivers) */}
         <div
           className={`${
-            mode === 'detail' ? 'hidden sm:flex' : 'hidden md:flex'
+            mode === 'detail' ? 'hidden sm:flex' : 'carousel-ls-top-decor hidden md:flex'
           } flex-col items-center text-center pt-0.5`}
         >
           {mode === 'carousel' ? (
@@ -2366,20 +2370,20 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
         </div>
 
         {/* Top-right Actions (Manage Teams button in Carousel + Mute/Garage Drawer) */}
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div className="pointer-events-auto flex shrink-0 items-center gap-2">
           {mode === 'carousel' && (
             <button
               type="button"
               onClick={onOpenTeamManager}
-              className="flex h-9 items-center gap-2 rounded-full border border-white/20 bg-black/55 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
+              className="hud-ls-top-btn flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-white/20 bg-black/55 px-3.5 text-xs font-medium tracking-wider text-white backdrop-blur-md transition hover:border-white/45 hover:bg-white/12 cursor-pointer"
               style={{ boxShadow: `0 0 16px ${activeTeam.accentHex}24` }}
             >
               <Shield
                 className="h-3.5 w-3.5 shrink-0"
                 style={{ color: activeTeam.accentHex }}
               />
-              <span>管理车队</span>
-              <span className="rounded-full bg-white/10 px-1.5 py-0.2 font-mono text-[10px] text-white/65 tabular-nums">
+              <span className="whitespace-nowrap">管理车队</span>
+              <span className="rounded-full bg-white/10 px-1.5 py-0.2 font-mono text-[10px] text-white/65 tabular-nums whitespace-nowrap">
                 {teams.length}/{MAX_TEAMS}
               </span>
             </button>
@@ -2390,7 +2394,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
               type="button"
               onClick={onToggleMute}
               title={isMuted ? '开启引擎声浪' : '静音引擎声浪'}
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white/75 backdrop-blur-md transition hover:border-white/35 hover:text-white cursor-pointer"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white/75 backdrop-blur-md transition hover:border-white/35 hover:text-white cursor-pointer"
             >
               {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
@@ -2399,16 +2403,16 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
           <button
             type="button"
             onClick={onToggleDrawer}
-            className="flex h-9 items-center gap-2 rounded-full border border-white/15 bg-black/50 px-3.5 text-xs font-medium tracking-wider text-white/90 backdrop-blur-md transition hover:border-white/40 hover:bg-white/10 cursor-pointer"
+            className="hud-ls-top-btn flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-white/15 bg-black/50 px-3.5 text-xs font-medium tracking-wider text-white/90 backdrop-blur-md transition hover:border-white/40 hover:bg-white/10 cursor-pointer"
           >
             <Upload
-              className="h-3.5 w-3.5 transition-colors duration-500"
+              className="h-3.5 w-3.5 shrink-0 transition-colors duration-500"
               style={{ color: activeTeam.accentHex }}
             />
-            <span className="hidden sm:inline">
+            <span className="hidden sm:inline whitespace-nowrap">
               {mode === 'detail' ? '上传涂装 / 车库设置' : '当前车队涂装'}
             </span>
-            <SlidersHorizontal className="h-3.5 w-3.5 text-white/55" />
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-white/55" />
           </button>
         </div>
       </header>
@@ -2717,24 +2721,24 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
 
       {/* ==================== BOTTOM CONTROLS ==================== */}
       {mode === 'carousel' ? (
-        <footer className="flex flex-col items-center gap-3 pb-1">
-          {/* Active Team Crest, Country, Drivers & Skin Status */}
-          <div className="flex flex-col items-center text-center">
-            <div className="flex items-center gap-2.5">
+        <footer className="carousel-ls-footer flex flex-col items-center gap-3 pb-1">
+          {/* Active Team Crest, Country, Drivers & Skin Status (moves below top bar on @media (max-height: 500px) so center 3D car stays unobstructed) */}
+          <div className="carousel-ls-team-header flex flex-col items-center text-center">
+            <div className="carousel-ls-team-title-row flex items-center gap-2.5">
               <TeamLogoBadge team={activeTeam} size="md" />
-              <h2 className="font-display text-base sm:text-xl font-bold tracking-[0.16em] text-white uppercase">
+              <h2 className="carousel-ls-team-name font-display text-base sm:text-xl font-bold tracking-[0.16em] text-white uppercase">
                 {activeTeam.name}
               </h2>
-              <span className="rounded-full border border-white/15 bg-black/50 px-2 py-0.5 font-tech text-[10px] text-white/70">
+              <span className="rounded-full border border-white/15 bg-black/50 px-2 py-0.5 font-tech text-[10px] text-white/70 whitespace-nowrap">
                 {formatCountryShort(activeTeam.countryCode)}
               </span>
             </div>
 
             {activeTeam.drivers.length > 0 && (
-              <div className="mt-1 flex flex-wrap items-center justify-center gap-2 text-[11px] text-white/65">
+              <div className="carousel-ls-driver-row mt-1 flex flex-wrap items-center justify-center gap-2 text-[11px] text-white/65">
                 {boundDriver ? (
                   <span
-                    className="rounded-full border px-2.5 py-0.5 font-tech text-[10px] font-semibold"
+                    className="rounded-full border px-2.5 py-0.5 font-tech text-[10px] font-semibold whitespace-nowrap"
                     style={{
                       borderColor: `${activeTeam.accentHex}77`,
                       backgroundColor: `${activeTeam.accentHex}20`,
@@ -2747,7 +2751,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
                   activeTeam.drivers.slice(0, 3).map((drv) => (
                     <span
                       key={drv.id}
-                      className="rounded-full border border-white/10 bg-black/40 px-2 py-0.5 font-tech text-[10px] text-white/60"
+                      className="rounded-full border border-white/10 bg-black/40 px-2 py-0.5 font-tech text-[10px] text-white/60 whitespace-nowrap"
                     >
                       <strong style={{ color: activeTeam.accentHex }}>
                         {formatDriverTag(drv)}
@@ -2758,7 +2762,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
               </div>
             )}
 
-            <div className="mt-1 flex items-center gap-2 font-tech text-[10px] tracking-[0.22em] text-white/50 uppercase">
+            <div className="carousel-ls-livery-meta mt-1 flex items-center gap-2 font-tech text-[10px] tracking-[0.22em] text-white/50 uppercase">
               <span>
                 {teamNumberLabel} / {totalTeamsLabel}
               </span>
@@ -2776,7 +2780,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
             <button
               type="button"
               onClick={onEnterDetail}
-              className="group relative flex items-center gap-2.5 rounded-full border px-8 py-2.5 font-display text-xs sm:text-sm font-bold tracking-[0.2em] text-white uppercase backdrop-blur-md transition-all duration-300 hover:scale-[1.03] cursor-pointer"
+              className="carousel-ls-cta-btn group relative flex items-center gap-2.5 rounded-full border px-8 py-2.5 font-display text-xs sm:text-sm font-bold tracking-[0.2em] text-white uppercase backdrop-blur-md transition-all duration-300 hover:scale-[1.03] cursor-pointer whitespace-nowrap"
               style={{
                 borderColor: `${activeTeam.accentHex}99`,
                 backgroundColor: `${activeTeam.accentHex}24`,
@@ -2784,7 +2788,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
               }}
             >
               <Sparkles
-                className="h-4 w-4 transition-transform group-hover:rotate-12"
+                className="h-4 w-4 shrink-0 transition-transform group-hover:rotate-12"
                 style={{ color: activeTeam.accentHex }}
               />
               <span>进入车库 / 换涂装</span>
@@ -2792,7 +2796,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
           </div>
 
           {/* Dynamic Team Quick Dot Strip (1..20) */}
-          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-3 py-1.5 backdrop-blur-md max-w-[92vw]">
+          <div className="carousel-ls-dots pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-3 py-1.5 backdrop-blur-md max-w-[92vw]">
             {teams.map((t, idx) => {
               const isCurrent = t.id === activeTeam.id;
               return (
@@ -2819,7 +2823,7 @@ export const ShowroomHUD: React.FC<ShowroomHUDProps> = ({
             })}
           </div>
 
-          <div className="font-tech text-[10px] tracking-[0.2em] text-white/35 uppercase text-center">
+          <div className="carousel-ls-hint font-tech text-[10px] tracking-[0.2em] text-white/35 uppercase text-center">
             左右滑动 / 滚轮 / 方向键 ← → 无限切换车队 · 点击中间赛车进入单车精修
           </div>
         </footer>

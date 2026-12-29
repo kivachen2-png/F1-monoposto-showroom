@@ -790,7 +790,7 @@ function buildDarkNeonReferenceBundle(
   const lightPoleGlowMat = new THREE.MeshBasicMaterial({
     color: '#bae6fd',
     transparent: true,
-    opacity: 0.82,
+    opacity: 0.65,
     toneMapped: false,
   });
 
@@ -1120,6 +1120,11 @@ export const TrackCircuitMesh: React.FC<TrackCircuitMeshProps> = ({
     Math.ceil(Math.max(circuit.maxX - circuit.minX, circuit.maxZ - circuit.minZ) + 2200)
   );
 
+  const neonBoundaryColor = useMemo(
+    () => new THREE.Color(lineHex).multiplyScalar(1.42),
+    [lineHex]
+  );
+
   return (
     <group name="f1-track-run-circuit">
       {/* Matte dark obsidian circuit ground plane covering the full active circuit & long-straight horizon */}
@@ -1135,14 +1140,14 @@ export const TrackCircuitMesh: React.FC<TrackCircuitMeshProps> = ({
       {/* Left & Right glowing complementary-color boundary lines */}
       <mesh geometry={leftGeo}>
         <meshBasicMaterial
-          color={lineHex}
+          color={neonBoundaryColor}
           side={THREE.DoubleSide}
           toneMapped={false}
         />
       </mesh>
       <mesh geometry={rightGeo}>
         <meshBasicMaterial
-          color={lineHex}
+          color={neonBoundaryColor}
           side={THREE.DoubleSide}
           toneMapped={false}
         />
@@ -1256,12 +1261,13 @@ export const TrackCircuitMesh: React.FC<TrackCircuitMeshProps> = ({
             );
           })}
 
-          {/* Subtle red ambient halo glow under the 5 light pods */}
+          {/* Subtle red ambient halo glow under the 5 light pods (elevated & tight falloff to avoid car-nose glare) */}
           <pointLight
-            position={[0, -0.35, -1.2]}
+            position={[0, 0.15, -0.85]}
             color="#ff1a1a"
-            intensity={startLightsLit * 1.4}
-            distance={18}
+            intensity={startLightsLit * 0.62}
+            distance={10.5}
+            decay={2}
           />
         </group>
       </group>

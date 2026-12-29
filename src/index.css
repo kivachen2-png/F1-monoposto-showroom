@@ -221,6 +221,99 @@
     max-height: calc(100dvh - 1rem) !important;
     overflow-y: auto !important;
   }
+
+  /* Showroom Carousel (Home): disperse center-blocking team text & CTA to top/bottom edges on short mobile landscape */
+  .carousel-ls-top-decor {
+    display: none !important;
+  }
+
+  .carousel-ls-team-header {
+    position: fixed !important;
+    top: calc(var(--hud-pad-top) + 1.95rem) !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    width: max-content !important;
+    max-width: calc(100vw - 2rem) !important;
+    gap: 0.1rem !important;
+    z-index: 21 !important;
+  }
+
+  .carousel-ls-team-title-row {
+    gap: 0.45rem !important;
+  }
+
+  .carousel-ls-team-name {
+    font-size: 0.88rem !important;
+    line-height: 1.1 !important;
+    letter-spacing: 0.13em !important;
+  }
+
+  .carousel-ls-driver-row {
+    margin-top: 0.15rem !important;
+    gap: 0.35rem !important;
+  }
+
+  .carousel-ls-livery-meta {
+    margin-top: 0.1rem !important;
+    font-size: 9px !important;
+    letter-spacing: 0.14em !important;
+  }
+
+  .carousel-ls-footer {
+    margin-top: auto !important;
+    gap: 0.35rem !important;
+    padding-bottom: 0 !important;
+  }
+
+  .carousel-ls-cta-btn {
+    padding: 0.36rem 1.35rem !important;
+    font-size: 11px !important;
+    letter-spacing: 0.16em !important;
+  }
+
+  .carousel-ls-dots {
+    padding: 0.18rem 0.6rem !important;
+    gap: 0.25rem !important;
+  }
+
+  .carousel-ls-dots button {
+    height: 0.8rem !important;
+  }
+
+  .carousel-ls-hint {
+    display: none !important;
+  }
+
+  /* T-Cam / Cockpit mobile landscape fine-tuning: shrink & nudge 268 / GEAR / DRS lower so 3D steering wheel OLED screen stays clear */
+  .hud-tcam-center-telemetry {
+    bottom: max(0.18rem, calc(env(safe-area-inset-bottom, 0px) * 0.45)) !important;
+    transform: translateX(-50%) scale(0.84) !important;
+    transform-origin: bottom center !important;
+  }
+
+  .hud-tcam-center-telemetry .hud-ls-speed-digits {
+    font-size: 1.85rem !important;
+    line-height: 0.92 !important;
+  }
+
+  .hud-tcam-center-telemetry .hud-tcam-meta-row {
+    margin-bottom: 1px !important;
+  }
+
+  .hud-tcam-center-telemetry .hud-ls-rpm-row {
+    margin-top: 1px !important;
+    font-size: 8px !important;
+  }
+
+  .hud-tcam-center-telemetry .hud-ls-rpm-leds {
+    margin-top: 2px !important;
+  }
+
+  .hud-tcam-right-telemetry {
+    bottom: max(0.2rem, calc(env(safe-area-inset-bottom, 0px) * 0.5)) !important;
+    transform: scale(0.88) !important;
+    transform-origin: bottom right !important;
+  }
 }
 
 .animate-pulse-glow {

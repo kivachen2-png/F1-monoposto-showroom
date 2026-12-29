@@ -453,11 +453,23 @@ const TeamAtmosphereRig: React.FC<{
 }> = ({ activeTeam, trackRunActive, trackPoseRef, telemetryRef }) => {
   const lightFollowRef = useRef<THREE.Group>(null);
   const keyLightRef = useRef<THREE.SpotLight>(null);
+  const keyTargetRef = useRef<THREE.Object3D>(null);
   const rimLightRef = useRef<THREE.SpotLight>(null);
+  const rimTargetRef = useRef<THREE.Object3D>(null);
   const fillLightRef = useRef<THREE.DirectionalLight>(null);
+  const fillRightLightRef = useRef<THREE.DirectionalLight>(null);
   const accentPointRef = useRef<THREE.PointLight>(null);
   const floorMatRef = useRef<THREE.MeshPhysicalMaterial>(null);
   const ringMatRef = useRef<THREE.MeshBasicMaterial>(null);
+
+  useEffect(() => {
+    if (keyLightRef.current && keyTargetRef.current) {
+      keyLightRef.current.target = keyTargetRef.current;
+    }
+    if (rimLightRef.current && rimTargetRef.current) {
+      rimLightRef.current.target = rimTargetRef.current;
+    }
+  }, []);
 
   const floorAlphaMap = useMemo(() => createFloorAlphaMap(), []);
   useEffect(() => () => floorAlphaMap.dispose(), [floorAlphaMap]);
@@ -494,35 +506,83 @@ const TeamAtmosphereRig: React.FC<{
           0,
           trackPoseRef.current.z
         );
+        // Align follow-rig with car heading in Track Run so elevated stadium lights always illuminate
+        // from above/behind and never shine low head-on into the T-Cam nose/Halo specular reflection angle
+        lightFollowRef.current.rotation.y = trackPoseRef.current.heading;
       } else {
         lightFollowRef.current.position.set(0, 0, 0);
+        lightFollowRef.current.rotation.y = 0;
       }
     }
     if (keyLightRef.current) {
       keyLightRef.current.color.lerp(targetColors.key, alpha);
+      const targetKeyIntensity = trackRunActive
+        ? activeTeam.keyIntensity * 5.2
+        : activeTeam.keyIntensity * 18;
       keyLightRef.current.intensity = THREE.MathUtils.lerp(
         keyLightRef.current.intensity,
-        activeTeam.keyIntensity * 18,
+        targetKeyIntensity,
         alpha
       );
+      if (trackRunActive) {
+        keyLightRef.current.position.set(4.8, 10.6, -3.2);
+      } else {
+        keyLightRef.current.position.set(5.5, 8.2, 6.0);
+      }
     }
     if (rimLightRef.current) {
       rimLightRef.current.color.lerp(targetColors.rim, alpha);
+      const targetRimIntensity = trackRunActive
+        ? activeTeam.rimIntensity * 3.4
+        : activeTeam.rimIntensity * 8.5;
       rimLightRef.current.intensity = THREE.MathUtils.lerp(
         rimLightRef.current.intensity,
-        activeTeam.rimIntensity * 8.5,
+        targetRimIntensity,
         alpha
       );
+      if (trackRunActive) {
+        rimLightRef.current.position.set(0.0, 8.8, -7.6);
+      } else {
+        rimLightRef.current.position.set(0.0, 5.8, -7.2);
+      }
     }
     if (fillLightRef.current) {
       fillLightRef.current.intensity = THREE.MathUtils.lerp(
         fillLightRef.current.intensity,
-        1.55,
+        trackRunActive ? 0.62 : 1.55,
         alpha
       );
+      if (trackRunActive) {
+        fillLightRef.current.position.set(-6.5, 9.4, -2.8);
+      } else {
+        fillLightRef.current.position.set(-6.5, 2.6, 1.5);
+      }
+    }
+    if (fillRightLightRef.current) {
+      fillRightLightRef.current.intensity = THREE.MathUtils.lerp(
+        fillRightLightRef.current.intensity,
+        trackRunActive ? 0.48 : 1.15,
+        alpha
+      );
+      if (trackRunActive) {
+        fillRightLightRef.current.position.set(6.5, 9.2, -3.2);
+      } else {
+        fillRightLightRef.current.position.set(6.5, 2.4, -1.2);
+      }
     }
     if (accentPointRef.current) {
       accentPointRef.current.color.lerp(targetColors.accent, alpha);
+      accentPointRef.current.intensity = THREE.MathUtils.lerp(
+        accentPointRef.current.intensity,
+        trackRunActive ? 0.22 : 1.6,
+        alpha
+      );
+      accentPointRef.current.distance = trackRunActive ? 4.8 : 7.5;
+      if (trackRunActive) {
+        accentPointRef.current.position.set(0, 2.6, -4.6);
+      } else {
+        accentPointRef.current.position.set(0, 0.75, -3.1);
+      }
     }
     if (floorMatRef.current) {
       floorMatRef.current.color.lerp(targetColors.floor, alpha);
@@ -537,9 +597,11 @@ const TeamAtmosphereRig: React.FC<{
 
   return (
     <>
-      <ambientLight intensity={0.48} color="#e2ebf8" />
-      <hemisphereLight args={['#f4f7fb', '#1d222c', 0.42]} />
+      <ambientLight intensity={trackRunActive ? 0.42 : 0.48} color="#e2ebf8" />
+      <hemisphereLight args={['#f4f7fb', '#1d222c', trackRunActive ? 0.36 : 0.42]} />
       <group ref={lightFollowRef}>
+        <object3D ref={keyTargetRef} position={[0, 0.45, 0]} />
+        <object3D ref={rimTargetRef} position={[0, 0.45, 0]} />
         <spotLight
           ref={keyLightRef}
           position={[5.5, 8.2, 6.0]}
@@ -568,6 +630,7 @@ const TeamAtmosphereRig: React.FC<{
           color="#f4f7fc"
         />
         <directionalLight
+          ref={fillRightLightRef}
           position={[6.5, 2.4, -1.2]}
           intensity={1.15}
           color="#eef3fa"
@@ -1112,13 +1175,14 @@ export const ShowroomScene: React.FC<ShowroomSceneProps> = ({
         telemetryRef={telemetryRef}
       />
 
-      {/* Cinema Post-Processing (multisampling=0 for Safari VRAM safety) */}
+      {/* Cinema Post-Processing (multisampling=0 for Safari VRAM safety; higher threshold & softer bloom in Track Run to prevent nose/Halo specular blowout) */}
       <EffectComposer multisampling={0}>
         <Bloom
           mipmapBlur
-          luminanceThreshold={0.92}
-          intensity={0.85}
-          radius={0.62}
+          luminanceThreshold={trackRunActive ? 1.26 : 0.92}
+          luminanceSmoothing={trackRunActive ? 0.2 : 0.025}
+          intensity={trackRunActive ? 0.38 : 0.85}
+          radius={trackRunActive ? 0.5 : 0.62}
         />
         <Vignette eskil={false} offset={0.22} darkness={0.58} />
       </EffectComposer>
